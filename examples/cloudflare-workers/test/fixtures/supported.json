@@ -1,0 +1,75 @@
+{
+    "kinds": [
+        {
+            "x402Version": 2,
+            "scheme": "exact",
+            "network": "canton:mainnet",
+            "extra": {
+                "transferMethods": [
+                    "transfer-factory"
+                ],
+                "synchronizerId": "global-domain::1220b1431ef217342db44d516bb9befde802be7d8899637d290895fa58880f19accc",
+                "feePayer": "ftp-x402-infrastructure::1220da867ceb28e1531ebfbea9ca9b25f75be06755999f48f0ec4b96f4174e3cd133",
+                "carriages": [
+                    "inline"
+                ],
+                "instruments": [
+                    {
+                        "admin": "decentralized-usdc-interchain-rep::12208115f1e168dd7e792320be9c4ca720c751a02a3053c7606e1c1cd3dad9bf60ef",
+                        "instrumentId": {
+                            "admin": "decentralized-usdc-interchain-rep::12208115f1e168dd7e792320be9c4ca720c751a02a3053c7606e1c1cd3dad9bf60ef",
+                            "id": "USDCx"
+                        },
+                        "symbol": "USDCx"
+                    },
+                    {
+                        "admin": "cbtc-network::12205af3b949a04776fc48cdcc05a060f6bda2e470632935f375d1049a8546a3b262",
+                        "instrumentId": {
+                            "admin": "cbtc-network::12205af3b949a04776fc48cdcc05a060f6bda2e470632935f375d1049a8546a3b262",
+                            "id": "CBTC"
+                        },
+                        "symbol": "CBTC"
+                    },
+                    {
+                        "admin": "excellar-issuer::12203d1e36930ee0e3fbb898add7e222a47ae9d2a5f0f6187e3a446ea32f871ce2ca",
+                        "instrumentId": {
+                            "admin": "excellar-issuer::12203d1e36930ee0e3fbb898add7e222a47ae9d2a5f0f6187e3a446ea32f871ce2ca",
+                            "id": "USDXLR"
+                        },
+                        "symbol": "USDXLR"
+                    },
+                    {
+                        "admin": "rails-cethMain-1::12200350ba6e96e3b701c3048b5aa013a8c1c08833e8ebf54339cff581055c29003a",
+                        "instrumentId": {
+                            "admin": "rails-cethMain-1::12200350ba6e96e3b701c3048b5aa013a8c1c08833e8ebf54339cff581055c29003a",
+                            "id": "cETH"
+                        },
+                        "symbol": "cETH"
+                    },
+                    {
+                        "admin": "ember-silver::1220ad9c097ae75192b4716854fa413aa8582c86a62b16714663cdab55e025cc79c4",
+                        "instrumentId": {
+                            "admin": "ember-silver::1220ad9c097ae75192b4716854fa413aa8582c86a62b16714663cdab55e025cc79c4",
+                            "id": "eXAG"
+                        },
+                        "symbol": "eXAG"
+                    },
+                    {
+                        "admin": "ember-gold::1220ad9c097ae75192b4716854fa413aa8582c86a62b16714663cdab55e025cc79c4",
+                        "instrumentId": {
+                            "admin": "ember-gold::1220ad9c097ae75192b4716854fa413aa8582c86a62b16714663cdab55e025cc79c4",
+                            "id": "eXAU"
+                        },
+                        "symbol": "eXAU"
+                    }
+                ]
+            }
+        }
+    ],
+    "extensions": [],
+    "signers": {
+        "canton:*": [
+            "ftp-x402-infrastructure::1220da867ceb28e1531ebfbea9ca9b25f75be06755999f48f0ec4b96f4174e3cd133"
+        ]
+    }
+}

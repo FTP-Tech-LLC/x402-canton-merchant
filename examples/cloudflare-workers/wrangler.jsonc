@@ -1,0 +1,17 @@
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "x402-canton-proxy",
+	"main": "src/index.ts",
+	"compatibility_date": "2026-11-01",
+	"observability": { "enabled": true },
+	"upload_source_maps": true,
+	"vars": {
+		// Canton party you are paid to, like name::1220…
+		"PAY_TO": "",
+		// Paths that need payment. Price is in tokens; asset is CC or a symbol from the facilitator's /supported list.
+		"PROTECTED_PATTERNS": [{ "pattern": "/premium/*", "price": "0.01", "asset": "CC", "description": "Premium content" }],
+		// Your API. Leave empty when the Worker runs on a route in front of your site.
+		"ORIGIN_URL": "",
+		"FACILITATOR_URL": "https://facilitator.ftptech.xyz",
+	},
+}
