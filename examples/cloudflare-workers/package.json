@@ -19,9 +19,6 @@
       "PROTECTED_PATTERNS": {
         "description": "JSON array of paths that need payment, for example `[{\"pattern\":\"/premium/*\",\"price\":\"0.01\",\"asset\":\"CC\"}]`. The price is in tokens. The asset is CC or a symbol from the facilitator's /supported list."
       },
-      "ORIGIN_URL": {
-        "description": "Your API, for example `https://api.example.com`. Leave empty when the Worker runs on a route in front of your site."
-      },
       "FACILITATOR_URL": {
         "description": "x402 facilitator that verifies and settles Canton payments. Defaults to FTP's MainNet facilitator."
       }
