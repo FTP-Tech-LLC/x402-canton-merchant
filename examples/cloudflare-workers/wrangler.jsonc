@@ -10,8 +10,30 @@
 		"PAY_TO": "",
 		// Paths that need payment. Price is in tokens; asset is CC or a symbol from the facilitator's /supported list.
 		"PROTECTED_PATTERNS": [{ "pattern": "/premium/*", "price": "0.01", "asset": "CC", "description": "Premium content" }],
-		// Your API. Leave empty when the Worker runs on a route in front of your site.
-		"ORIGIN_URL": "",
 		"FACILITATOR_URL": "https://facilitator.ftptech.xyz",
+		// EXTERNAL ORIGIN - your API on its own URL. Uncomment and set it when you connect your API.
+		// "ORIGIN_URL": "https://api.example.com",
 	},
+	// =========================================================================
+	// ROUTES - run the proxy in front of your own site
+	// =========================================================================
+	// With a route and no ORIGIN_URL, requests go on to the origin in your Cloudflare DNS.
+	//
+	// "routes": [
+	// 	{
+	// 		"pattern": "api.example.com/*",
+	// 		"zone_name": "example.com",
+	// 	},
+	// ],
+	// =========================================================================
+	// SERVICE BINDING - your API is another Worker in this account
+	// =========================================================================
+	// Faster than ORIGIN_URL (no network hop), and the origin Worker needs no public route.
+	//
+	// "services": [
+	// 	{
+	// 		"binding": "ORIGIN_SERVICE",
+	// 		"service": "my-origin-worker",
+	// 	},
+	// ],
 }

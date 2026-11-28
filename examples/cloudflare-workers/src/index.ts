@@ -28,6 +28,8 @@ export interface Env {
   PAY_TO?: string;
   PROTECTED_PATTERNS?: unknown;
   ORIGIN_URL?: string;
+  /** Service binding to an origin Worker; wins over ORIGIN_URL. */
+  ORIGIN_SERVICE?: { fetch(request: Request): Promise<Response> };
   /** Secret: sent to the origin as x402-origin-secret. */
   ORIGIN_SECRET?: string;
   FACILITATOR_URL?: string;
@@ -201,7 +203,12 @@ export function createApp() {
   app.get("/__x402/protected", (c) => c.json({ paid: true, message: "Paid in Canton through x402." }));
   app.all("*", (c) => {
     const cfg = c.get("cfg");
-    return proxy(c.req.raw, { origin: cfg.origin, originSecret: cfg.originSecret, paid: c.get("paid") });
+    return proxy(c.req.raw, {
+      service: c.env.ORIGIN_SERVICE,
+      origin: cfg.origin,
+      originSecret: cfg.originSecret,
+      paid: c.get("paid"),
+    });
   });
   return app;
 }

@@ -103,6 +103,13 @@ test("free paths go to the origin without payment headers and never call the fac
   assert.equal(toFacilitator(), 0);
 });
 
+test("with an ORIGIN_SERVICE binding, free paths go to that Worker", async () => {
+  const service = { fetch: async (r: Request) => Response.json({ from: "service", path: new URL(r.url).pathname }) };
+  const res = await createApp().request("https://w.test/public/x", {}, env({ ORIGIN_SERVICE: service }));
+  assert.deepEqual(await res.json(), { from: "service", path: "/public/x" });
+  assert.equal(toOrigin(), 0);
+});
+
 test("ORIGIN_SECRET reaches the origin", async () => {
   const res = await createApp().request("https://w.test/public", {}, env({ ORIGIN_SECRET: "s3cret" }));
   assert.equal((await res.json()).secret, "s3cret");

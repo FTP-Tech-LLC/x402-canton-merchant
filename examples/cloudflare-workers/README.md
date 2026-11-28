@@ -11,7 +11,7 @@ Live demo: [`/__x402/protected`](https://x402-canton-proxy.ftptech.workers.dev/_
 - A request that matches `PROTECTED_PATTERNS` gets `402 Payment Required` until it carries a valid payment. Every other request goes to your origin for free.
 - A paid request reaches the origin first. The payment settles only on a 2xx answer, so the payer is not charged when your API fails or redirects.
 - Free paths never wait for the facilitator. If it is down, paid paths answer 503 and the rest keeps working.
-- `/__x402/health` is free. `/__x402/protected` is a paid example that works before an origin is set.
+- `/__x402/health` is free. `/__x402/protected` is a paid example that works before you connect your API.
 
 ## Before you deploy
 
@@ -33,11 +33,21 @@ To charge a token instead of CC, add its preapproval as well: `preapproval --adm
 | --- | --- | --- |
 | `PAY_TO` | `name::1220…` | Party you are paid to. Required. |
 | `PROTECTED_PATTERNS` | `[{"pattern": "/premium/*", "price": "0.01", "asset": "CC"}]` | Paths that need payment. `pattern` may start with a method (`GET /api/*`) and use `*` and `[param]`. `price` is in tokens, up to 10 decimals. `asset` is `CC` or a symbol from the facilitator's [`/supported`](https://facilitator.ftptech.xyz/supported) list: USDCx, CBTC, USDXLR, cETH, eXAG, eXAU. |
-| `ORIGIN_URL` | `https://api.example.com` | Where requests go after the paywall. Leave it empty when the Worker runs on a route in front of your site. |
 | `FACILITATOR_URL` | `https://facilitator.ftptech.xyz` | Facilitator that verifies and settles. |
+| `ORIGIN_URL` | `https://api.example.com` | Optional, see [Connect your API](#connect-your-api). |
 | `ORIGIN_SECRET` | secret | Optional. Sent to the origin as `x402-origin-secret`, so it needs an https `ORIGIN_URL`. Set it with `npx wrangler secret put ORIGIN_SECRET`. |
 
 Patterns are checked in order and the first match sets the price, so list specific paths before wildcards. A bad setting fails closed: the Worker answers 500 with the reason. An asset the facilitator does not list stops only its own paid paths.
+
+## Connect your API
+
+The Deploy button asks only for `PAY_TO`, so a fresh Worker answers just `/__x402/*`, like the live demo. Then pick one of the blocks in `wrangler.jsonc` and uncomment it:
+
+- **Route in front of your site:** `routes`. Requests go on to the origin in your Cloudflare DNS.
+- **API on its own URL:** `ORIGIN_URL` in `vars`.
+- **API in another Worker of this account:** the `ORIGIN_SERVICE` service binding. It wins over `ORIGIN_URL`.
+
+Commit the change to your copy of the repository and it deploys again. Keep settings in `wrangler.jsonc`: a deploy replaces variables set in the dashboard.
 
 ## Lock the origin
 
@@ -56,7 +66,7 @@ Pay from a second wallet: a party cannot pay itself. `npm test` runs the unit te
 
 ## Deploy
 
-Use the button above, or run `npx wrangler deploy` and set the variables in `wrangler.jsonc` or the Cloudflare dashboard.
+Use the button above, or set `PAY_TO` in `wrangler.jsonc` and run `npx wrangler deploy`.
 
 ## Notes
 

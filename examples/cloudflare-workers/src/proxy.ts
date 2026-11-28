@@ -32,6 +32,8 @@ const CONDITIONAL = ["if-none-match", "if-modified-since", "if-match", "if-unmod
 export const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
 export interface ProxyOptions {
+  /** Service binding to another Worker (ORIGIN_SERVICE). Wins over ORIGIN_URL. */
+  service?: { fetch(request: Request): Promise<Response> };
   origin: URL | undefined;
   /** Sent as x402-origin-secret so the origin can refuse traffic that skipped the paywall. */
   originSecret?: string;
@@ -40,7 +42,8 @@ export interface ProxyOptions {
 }
 
 export async function proxy(request: Request, opts: ProxyOptions): Promise<Response> {
-  const { origin, originSecret, paid } = opts;
+  const { service, originSecret, paid } = opts;
+  const origin = service ? undefined : opts.origin;
   const incoming = new URL(request.url);
   const headers = new Headers(request.headers);
   for (const name of DROP) headers.delete(name);
@@ -66,17 +69,23 @@ export async function proxy(request: Request, opts: ProxyOptions): Promise<Respo
       return Response.json({ error: "origin_loop", message: "ORIGIN_URL points at this Worker." }, { status: 508 });
     }
   } else {
-    // On a route in front of a site, a subrequest to the same URL goes to that site.
-    if (incoming.hostname.endsWith(".workers.dev") || LOCAL_HOSTS.has(incoming.hostname)) {
+    // Service binding: the bound Worker gets the same URL. Route mode: on a route in
+    // front of a site, a subrequest to the same URL goes to that site.
+    if (!service && (incoming.hostname.endsWith(".workers.dev") || LOCAL_HOSTS.has(incoming.hostname))) {
       return Response.json(
-        { error: "no_origin", message: "Set ORIGIN_URL, or run this Worker on a route in front of your site." },
+        {
+          error: "no_origin",
+          message: "No origin: add a route, ORIGIN_URL or an ORIGIN_SERVICE binding in wrangler.jsonc.",
+        },
         { status: 404 },
       );
     }
     target = incoming;
   }
 
-  const res = await fetch(target.toString(), init);
+  const res = service
+    ? await service.fetch(new Request(target.toString(), init))
+    : await fetch(target.toString(), init);
   if (res.status < 300 || res.status >= 400) return res;
 
   // A redirect to the origin's own pages inside ORIGIN_URL keeps the client on this Worker.

@@ -108,3 +108,20 @@ test("without an origin on a route it passes the request on to the same URL", as
   assert.equal(seen[0]?.url, "https://shop.example/x?y=1");
   assert.equal(seen[0]?.headers.get("payment-signature"), null);
 });
+
+test("a service binding gets the request with the Worker's own URL and wins over ORIGIN_URL", async () => {
+  const got: Request[] = [];
+  const service = { fetch: async (r: Request) => (got.push(r), new Response("from service")) };
+  const req = new Request("https://worker.example/report?x=1", { headers: { "payment-signature": "secret" } });
+  const res = await proxy(req, { service, origin: ORIGIN, paid: false });
+  assert.equal(await res.text(), "from service");
+  assert.equal(got[0]?.url, "https://worker.example/report?x=1");
+  assert.equal(got[0]?.headers.get("payment-signature"), null);
+  assert.equal(seen.length, 0, "no fetch to ORIGIN_URL");
+});
+
+test("a paid redirect from a service binding is not charged either", async () => {
+  const service = { fetch: async () => new Response(null, { status: 302, headers: { location: "/login" } }) };
+  const res = await proxy(new Request("https://worker.example/report"), { service, origin: undefined, paid: true });
+  assert.equal(res.status, 502);
+});
