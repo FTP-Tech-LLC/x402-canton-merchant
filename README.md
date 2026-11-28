@@ -8,6 +8,7 @@ Charge per HTTP request in Canton Coin or a CIP-56 token. Middleware for Express
 | [`@ftptech/x402-canton-next`](packages/next/README.md) | `npm i @ftptech/x402-canton-next` |
 | [Go: net/http, gin, echo](go/README.md) | `go get github.com/FTP-Tech-LLC/x402-canton-merchant/go/canton` |
 | [Python: FastAPI, Flask](python/README.md) | `pip install "ftptech-x402-canton[fastapi]"` |
+| [Cloudflare Workers: x402 proxy template](examples/cloudflare-workers/README.md) | [Deploy to Cloudflare](https://deploy.workers.cloudflare.com/?url=https://github.com/FTP-Tech-LLC/x402-canton-merchant/tree/main/examples/cloudflare-workers) |
 
 ## Quickstart
 
