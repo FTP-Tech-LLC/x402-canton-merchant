@@ -27,8 +27,8 @@ importers:
   packages/express:
     dependencies:
       '@ftptech/x402-canton-core':
-        specifier: ^1.9.2
-        version: 1.9.2
+        specifier: ^1.9.3
+        version: 1.9.3
     devDependencies:
       '@types/express':
         specifier: ^5.0.0
@@ -49,8 +49,8 @@ importers:
   packages/next:
     dependencies:
       '@ftptech/x402-canton-core':
-        specifier: ^1.9.2
-        version: 1.9.2
+        specifier: ^1.9.3
+        version: 1.9.3
 
 packages:
 
@@ -230,8 +230,8 @@ packages:
     resolution: {integrity: sha512-43/qtrDUokr7LJqoF2c3+RInu/t4zfrpYdoSDfYyhg52rwLV6TnOvdG4fXm7IkSB3wErkcmJS9iEhjVtOSEjjA==}
     engines: {node: ^18.18.0 || ^20.9.0 || >=21.1.0}
 
-  '@ftptech/x402-canton-core@1.9.2':
-    resolution: {integrity: sha512-ftq9a1nRaTdOzJBTipr0hILVeSaDIeFF/zhofrogfEhQkWNjsKgr/Hopic55O7nLlNKLYqS+Yfn++pA7SS6vPQ==}
+  '@ftptech/x402-canton-core@1.9.3':
+    resolution: {integrity: sha512-BTDsRISqXtKRwwwHtMWpV+Fpz+myleMsaNFnFG73JjBxJf7fk3TNYHs8GeJTXvZM6X5E7zJf8YZ8UgijwSeh4Q==}
 
   '@humanfs/core@0.19.2':
     resolution: {integrity: sha512-UhXNm+CFMWcbChXywFwkmhqjs3PRCmcSa/hfBgLIb7oQ5HNb1wS0icWsGtSAUNgefHeI+eBrA8I1fxmbHsGdvA==}
@@ -1565,7 +1565,7 @@ snapshots:
       '@eslint/core': 0.17.0
       levn: 0.4.1
 
-  '@ftptech/x402-canton-core@1.9.2': {}
+  '@ftptech/x402-canton-core@1.9.3': {}
 
   '@humanfs/core@0.19.2':
     dependencies:
