@@ -3,8 +3,11 @@
  */
 import { describe, it, expect, vi } from "vitest";
 import {
+  HEADER_PAYMENT_REQUIRED_V2,
+  HEADER_PAYMENT_RESPONSE_V2,
   HEADER_PAYMENT_SIGNATURE_V2,
   createInMemoryRedeemedStore,
+  decodeBase64Json,
   encodeBase64Json,
   type PaymentRequirements,
 } from "@ftptech/x402-canton-core";
@@ -64,6 +67,126 @@ describe("withCantonPayment, money-safety", () => {
     expect((await handler(paid())).status).toBe(502);
     expect((await handler(paid())).status).toBe(200);
     expect(calls).toBe(2);
+  });
+
+  const failures: [string, () => Promise<Response>, (number | string)[]][] = [
+    ["answers 502", async () => Response.json({ error: "upstream down" }, { status: 502 }), [502, 502, 402, 402, 402]],
+    [
+      "throws",
+      async () => {
+        throw new Error("database down");
+      },
+      ["threw", "threw", "threw", 402, 402],
+    ],
+  ];
+  it.each(failures)("a handler that %s on every try gets the payment back twice: three runs at most", async (_l, fail, expected) => {
+    let calls = 0;
+    const fetch = facilitator(`upd-next-5xx-again-${++seq}`);
+    const handler = withCantonPayment(
+      async () => {
+        calls++;
+        return fail();
+      },
+      { accepts: [requirements()], facilitatorUrl: "http://fac.test", fetch: fetch as never, redeemed: createInMemoryRedeemedStore() }
+    );
+    const statuses: (number | string)[] = [];
+    for (let i = 0; i < 5; i++) {
+      statuses.push(await Promise.resolve(handler(paid())).then((r) => r.status, () => "threw"));
+    }
+    expect(statuses).toEqual(expected);
+    expect(calls).toBe(3);
+  });
+
+  it("instances that share one redeemed store share the three runs", async () => {
+    const redeemed = createInMemoryRedeemedStore();
+    const fetch = facilitator(`upd-next-shared-${++seq}`);
+    let calls = 0;
+    const handlers = [];
+    for (let i = 0; i < 3; i++) {
+      vi.resetModules();
+      const { withCantonPayment: fresh } = await import("./index.js");
+      handlers.push(
+        fresh(
+          async () => {
+            calls++;
+            return Response.json({ error: "upstream" }, { status: 502 });
+          },
+          { accepts: [requirements()], facilitatorUrl: "http://fac.test", fetch: fetch as never, redeemed }
+        )
+      );
+    }
+    const statuses: number[] = [];
+    for (const h of [...handlers, ...handlers]) statuses.push((await h(paid())).status);
+    expect(statuses).toEqual([502, 502, 402, 402, 402, 402]);
+    expect(calls).toBe(3);
+  });
+
+  it("a 5xx on the last run is the final answer: the content was not delivered", async () => {
+    const id = `upd-next-last-${++seq}`;
+    const handler = withCantonPayment(async () => Response.json({ error: "upstream" }, { status: 502 }), {
+      accepts: [requirements()],
+      facilitatorUrl: "http://fac.test",
+      fetch: facilitator(id) as never,
+      redeemed: createInMemoryRedeemedStore(),
+    });
+    await handler(paid());
+    await handler(paid());
+    const last = await handler(paid());
+    expect(last.status).toBe(402);
+    expect(await last.json()).toEqual({
+      error: "payment_already_redeemed",
+      message: "the content was not delivered, and this payment cannot be served again: do NOT pay again",
+    });
+    expect(last.headers.get(HEADER_PAYMENT_REQUIRED_V2)).toBeNull();
+    expect(last.headers.get("retry-after")).toBeNull();
+    const receipt = decodeBase64Json<{ success?: boolean; errorReason?: string; transaction?: string }>(
+      last.headers.get(HEADER_PAYMENT_RESPONSE_V2) as string
+    );
+    expect(receipt).toMatchObject({ success: false, errorReason: "payment_already_redeemed", transaction: id });
+  });
+
+  it("a 429 after settlement is a 503 to retry the same payment, and spends no run", async () => {
+    const id = `upd-next-429-${++seq}`;
+    const answers = [429, 429, 429, 429, 502, 502, 502, 200];
+    let calls = 0;
+    const handler = withCantonPayment(
+      async () => Response.json({ error: "slow down" }, { status: answers[calls++], headers: { "X-Leak": "1" } }),
+      { accepts: [requirements()], facilitatorUrl: "http://fac.test", fetch: facilitator(id) as never, redeemed: createInMemoryRedeemedStore() }
+    );
+    const responses: Response[] = [];
+    for (let i = 0; i < answers.length; i++) responses.push(await handler(paid()));
+    expect(responses.map((r) => r.status)).toEqual([503, 503, 503, 503, 502, 502, 402, 402]);
+    const limited = responses[0] as Response;
+    expect(await limited.json()).toEqual({ error: "the merchant is rate limiting: do NOT pay again; retry the same payment" });
+    expect(limited.headers.get("retry-after")).toBe("3");
+    expect(limited.headers.get("cache-control")).toBe("no-store");
+    expect(limited.headers.get("x-leak")).toBeNull();
+    const receipt = decodeBase64Json<{ success?: boolean; errorReason?: string; transaction?: string }>(
+      limited.headers.get(HEADER_PAYMENT_RESPONSE_V2) as string
+    );
+    expect(receipt).toMatchObject({ success: false, errorReason: "settlement_pending", transaction: id });
+    expect(calls).toBe(7);
+  });
+
+  it("the answer after the last run carries the updateId and no offer", async () => {
+    const id = `upd-next-final-${++seq}`;
+    const handler = withCantonPayment(async () => Response.json({ data: "premium-payload" }), {
+      accepts: [requirements()],
+      facilitatorUrl: "http://fac.test",
+      fetch: facilitator(id) as never,
+      redeemed: createInMemoryRedeemedStore(),
+    });
+    expect((await handler(paid())).status).toBe(200);
+    const replay = await handler(paid());
+    expect(replay.status).toBe(402);
+    expect(await replay.json()).toEqual({ error: "payment_already_redeemed", message: "this payment cannot be served again" });
+    expect(replay.headers.get(HEADER_PAYMENT_REQUIRED_V2)).toBeNull();
+    expect(replay.headers.get("retry-after")).toBeNull();
+    expect(replay.headers.get("cache-control")).toBe("no-store");
+    const receipt = decodeBase64Json<{ success?: boolean; errorReason?: string; transaction?: string }>(
+      replay.headers.get(HEADER_PAYMENT_RESPONSE_V2) as string
+    );
+    expect(receipt).toMatchObject({ success: false, errorReason: "payment_already_redeemed", transaction: id });
   });
 
   it("the 402 is no-store and the paid response is private, merged with the handler's own", async () => {

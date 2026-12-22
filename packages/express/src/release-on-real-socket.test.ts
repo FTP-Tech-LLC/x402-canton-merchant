@@ -171,20 +171,22 @@ describe("the release listener on a real socket with keep-alive", () => {
     expect(r.released).toBe(true);
   });
 
-  it("a second middleware 4xx on the same payment keeps it spent", async () => {
+  it("a third middleware 4xx on the same payment keeps it spent", async () => {
     // A handler mounted with app.use may answer a 4xx as its paid answer; the
-    // payment is not bound to the query, so it is given back only once.
+    // payment is not bound to the query, so it is given back only twice.
     const s = await serve(served, "/paid", { after: denyAuth });
     expect(await s.get()).toBe(401); // given back: the retry gets through
+    expect(await s.get()).toBe(401); // given back
     expect(await s.get()).toBe(401); // not again
     expect(await s.released()).toBe(false);
     await s.close();
   });
 
-  it("a 404 from the router is given back once too", async () => {
+  it("a 404 from the router is given back twice too", async () => {
     // An app.use handler's own 404 ("not registered") looks the same to the
     // gate, and it may be the paid answer.
     const s = await serve(undefined as unknown as express.RequestHandler, "/paid");
+    expect(await s.get()).toBe(404); // given back
     expect(await s.get()).toBe(404); // given back
     expect(await s.get()).toBe(404); // not again
     expect(await s.released()).toBe(false);

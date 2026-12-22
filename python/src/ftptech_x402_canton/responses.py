@@ -61,6 +61,10 @@ MSG_NOT_READY = (
 )
 MSG_INTERNAL = "internal error: nothing was charged; retry the same payment"
 MSG_SETTLEMENT_FAILED = "settlement_failed"
+MSG_RUNS_SPENT = (
+    "the content was not delivered, and this payment cannot be served again: do NOT pay again"
+)
+MSG_RUNS_SPENT_UNCHARGED = "nothing was charged, and this payment cannot be served again"
 
 #: The only headers a gate-made error answer keeps.
 GATE_ALLOWED_HEADERS = frozenset(
@@ -135,6 +139,25 @@ def already_redeemed(update_id: str) -> GateResponse:
         network=CANTON_MAINNET_CAIP2,
     )
     return gate_error(402, ERR_REASON_ALREADY_REDEEMED, [payment_response_header(receipt)])
+
+
+def runs_spent(update_id: str, *, charged: bool) -> GateResponse:
+    """402 for a payment whose handler runs are spent without a delivery: no offer, no
+    Retry-After, the reason in PAYMENT-RESPONSE and the plain words in the body."""
+    receipt = SettleResponse(
+        success=False,
+        error_reason=ERR_REASON_ALREADY_REDEEMED,
+        transaction=update_id,
+        network=CANTON_MAINNET_CAIP2,
+    )
+    message = MSG_RUNS_SPENT if charged else MSG_RUNS_SPENT_UNCHARGED
+    body = json.dumps({"error": ERR_REASON_ALREADY_REDEEMED, "message": message}).encode()
+    headers: Headers = [
+        (HEADER_CONTENT_TYPE, CONTENT_TYPE_JSON),
+        (HEADER_CACHE_CONTROL, CACHE_CONTROL_NO_STORE),
+        payment_response_header(receipt),
+    ]
+    return GateResponse(402, headers, body)
 
 
 def scrub_to_gate_headers(headers: Headers) -> Headers:

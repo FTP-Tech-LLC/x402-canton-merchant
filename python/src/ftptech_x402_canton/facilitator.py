@@ -276,6 +276,31 @@ class CantonFacilitator:
             )
             return self._unknown(state)
 
+    def learn_outcome(
+        self, payload: PaymentPayload, requirements: PaymentRequirements
+    ) -> SettleResponse:
+        """The retry of an attempt whose outcome is unknown asks /settle with these bytes before
+        the handler runs, whether or not the payer is still there. A settled answer is recorded
+        and becomes the request's prior record; nothing is claimed."""
+        state = self._state_for(payload)
+        digests = (
+            payment_digest(payload, requirements),
+            legacy_payment_digest(payload, requirements),
+        )
+        try:
+            return self._settle_with_retries(
+                state, request_body(payload, requirements), digests, learn=True
+            )
+        except Exception as error:
+            event(
+                self._log,
+                logging.ERROR,
+                "unexpected error asking /settle for an unknown outcome",
+                canonicalHash=state.identity.canonical_hash,
+                errorType=type(error).__name__,
+            )
+            return self._unknown(state)
+
     def _settle(
         self, state: RequestState, payload: PaymentPayload, requirements: PaymentRequirements
     ) -> SettleResponse:
@@ -320,6 +345,7 @@ class CantonFacilitator:
         )
         try:
             self._ledger.save_attempt(state.identity.canonical_hash, attempt)
+            self._keep_runs(state)
         except StoreFullError:
             with state.mutex:
                 state.not_charged, state.not_charged_message = True, MSG_STORE_FULL
@@ -342,7 +368,7 @@ class CantonFacilitator:
         return True
 
     def _settle_with_retries(
-        self, state: RequestState, body: bytes, digests: tuple[str, str]
+        self, state: RequestState, body: bytes, digests: tuple[str, str], *, learn: bool = False
     ) -> SettleResponse:
         retry = 0
         while True:
@@ -353,7 +379,7 @@ class CantonFacilitator:
             answer = self._transport.post("/settle", body, self._settings.settle_timeout)
             verdict = classify_settle(answer)
             if verdict.kind is not _Kind.UNKNOWN:
-                return self._act_on(state, verdict, digests)
+                return self._act_on(state, verdict, digests, learn=learn)
             self._note_unknown(state, verdict, answer)
             if self._calls(state) >= self._settings.settle_calls:
                 return self._unknown(state)
@@ -361,7 +387,7 @@ class CantonFacilitator:
             retry += 1
 
     def _act_on(
-        self, state: RequestState, verdict: _Verdict, digests: tuple[str, str]
+        self, state: RequestState, verdict: _Verdict, digests: tuple[str, str], *, learn: bool
     ) -> SettleResponse:
         if verdict.kind in (_Kind.SUCCESS, _Kind.ALREADY_SETTLED):
             # SUCCESS is the settle itself; ALREADY_SETTLED is the facilitator's answer
@@ -372,6 +398,7 @@ class CantonFacilitator:
                 verdict.payer or state.payer,
                 digests[0],
                 record_known=False,
+                learn=learn,
             )
         # A definite refusal: nothing moved, so a retry goes through /verify again.
         hash = state.identity.canonical_hash
@@ -408,7 +435,14 @@ class CantonFacilitator:
         return _refusal(verdict.reason, "", verdict.payer)
 
     def _deliver(
-        self, state: RequestState, update_id: str, payer: str, digest: str, *, record_known: bool
+        self,
+        state: RequestState,
+        update_id: str,
+        payer: str,
+        digest: str,
+        *,
+        record_known: bool,
+        learn: bool = False,
     ) -> SettleResponse:
         """Record the settled payment and take the delivery claim.
 
@@ -422,6 +456,15 @@ class CantonFacilitator:
                 self._ledger.save_settled(state.identity.canonical_hash, record)
             except Exception as error:
                 return self._withhold(state, update_id, error)
+            self._keep_runs(state)
+            if learn:
+                state.prior = record
+                return SettleResponse(
+                    success=True,
+                    transaction=update_id,
+                    network=CANTON_MAINNET_CAIP2,
+                    payer=payer or None,
+                )
         if state.payer_gone():
             return self._withhold(state, update_id, None)
         try:
@@ -440,6 +483,13 @@ class CantonFacilitator:
             network=CANTON_MAINNET_CAIP2,
             payer=payer or None,
         )
+
+    def _keep_runs(self, state: RequestState) -> None:
+        """Runs taken before the payment had a record live only its lifetime: keep them with it."""
+        with state.mutex:
+            run, short, state.run_short = state.run, state.run_short, False
+        if short and run:
+            self._ledger.keep_runs(state.identity.canonical_hash, run, state.token)
 
     def _withhold(
         self, state: RequestState, update_id: str, cause: Exception | None

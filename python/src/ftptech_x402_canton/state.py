@@ -51,6 +51,11 @@ class RequestState:
     redeemed_tx: str = ""
     claimed_tx: str = ""  # updateId this request claimed, released if the write fails
     refused: bool = False  # the facilitator gave a definite refusal
+    run: int = 0  # the handler run this request took, given back on a 429
+    run_short: bool = False  # the run was taken before the payment had a record
+    #: How long a run of a payment with no record lives: the longest deadline a payment can carry
+    #: (the gate cannot read the payment's own) plus this budget.
+    run_ttl: float = 0.0
 
     def snapshot(self) -> RequestState:
         """A copy of the outcome flags, safe to read without the lock."""

@@ -46,13 +46,24 @@ Every rule, limit and caveat of the plugin, by topic. The [README](README.md) ha
 ## Lost answers and unknown outcomes
 
 - The attempt is recorded, with a digest of the signed bytes, before the first /settle.
-- If the answer is lost, the retry of the same payment skips /verify (which would say "expired") and /settle answers from the facilitator's own record.
+- If the answer is lost, the retry of the same payment skips /verify (which would say "expired") and asks /settle again with the same bytes before your handler runs, also when the payer has already left. The facilitator answers from its own record: a settled payment is served, a refusal is 402 `settlement_failed`, and an outcome still unknown is 503 `do NOT pay again` without running your handler.
 - After a process restart this needs `RedisStore`. The memory store forgets the attempt, and a retry after the payment deadline is refused as expired.
 - If the outcome is still unknown, the answer is 503 `payment outcome unknown: do NOT pay again; retry the same payment`, never 402.
 - The canonical hash is logged at warning level so you can reconcile.
 - `payer_from(request)` is the payer /verify proved, or the one recorded for a retry.
 - On a retry of a payment that may already have moved (`is_retry(request)`), a 4xx, 5xx, redirect, invalid status or exception from your handler is answered 503 `do NOT pay again` with the updateId. It is not passed through: a limiter should not refuse it.
-- The retry of a withheld or unknown payment runs your handler again, and so may a resend after a payer left before settle. Make paid side effects idempotent per payment.
+- `is_retry(request)` tells a limiter to let the retry through. A per-payer 429 on a retry is turned into that 503 and spends no run: the payment keeps being refused while the limiter refuses.
+
+## Runs per payment
+
+- One payment runs your handler at most three times: the first request and two resends of the same signature, as many as the FTP client sends after a 5xx. Make paid side effects idempotent per payment.
+- Every run counts, also one whose payer left, whose write failed, whose retry your handler refused, or a resend after a payer left before settle (nothing charged).
+- A 429 from your handler, and a payer who left before your handler started, spend no run.
+- Runs are counted in the store under the payment's hash, shared by every instance on that store. A run of a payment that has no record yet lives an hour plus the request budget: the payer sets the payment's deadline, a facilitator accepts one up to an hour ahead, and the gate cannot read it. Once the payment is recorded, its runs live as long as its record (26 hours).
+- A custom store's `mark_delivered`, and a custom Redis client's `set`, must overwrite whatever the key holds with the given TTL, like `SET` (the built-in stores do). The gate keeps the runs of earlier requests with the record through it. A compare-and-set version lets them lapse after about an hour, and a payment that is recorded but not yet delivered could then run your handler up to three more times.
+- After the third run the same payment is answered 402 `payment_already_redeemed` before your handler runs: no offer, no Retry-After, and the updateId in PAYMENT-RESPONSE when the payment settled. The body says whether the payment was charged.
+- On the third run, an answer that would tell the payer to retry the same payment is that final 402 instead: no run is left for the retry.
+- A store failure while a run is counted answers 503 before your handler runs: nothing runs uncounted.
 
 ## Delivery and claims
 
@@ -125,19 +136,19 @@ Every rule, limit and caveat of the plugin, by topic. The [README](README.md) ha
 - It warns if requests were still running. At interpreter exit it logs at error what a server you never closed left behind.
 - Once `close()` or `aclose()` begins, a request that carries a payment gets 503 `payment in progress`. The unpaid offer is still answered.
 - They wait up to their timeout (default `request_budget(config)`) for paid requests in flight. uvicorn exits right after the lifespan, so that timeout is the last bound on settles in flight.
-- Set gunicorn `--graceful-timeout 470`, uvicorn `--timeout-graceful-shutdown` and hypercorn `--graceful-timeout` to the request budget and your platform's stop timeout. Otherwise a deploy kills settles in flight.
+- Set gunicorn `--graceful-timeout 530`, uvicorn `--timeout-graceful-shutdown` and hypercorn `--graceful-timeout` to the request budget and your platform's stop timeout. Otherwise a deploy kills settles in flight.
 - The final reconciler pass runs on a daemon thread, with at least 1 s past the timeout. `close` and `aclose` return then, and the process exit does not wait for it.
 - It first writes records that only process memory holds, then releases locks and claims, and logs at error what it did not finish.
 - A claim or lock it did not release ends with its TTL. A record it did not write is lost, and a later retry of that payment is refused as expired.
 
 ## Timeouts and sizes
 
-- One paid request holds a worker for `request_budget(config)`: 465 s with the defaults (120 s payment lifetime, 4 settle calls of 65 s, the pauses, 7 store calls of 10 s). A single settle usually takes under 60 s.
-- The budget assumes a store call under 10 s. `from_url`'s 1 s timeouts keep a call (about 8 round trips) under that. With raised timeouts the budget grows by 7 calls times the difference, for a `RedisStore` over redis-py; a custom store can set `call_budget_seconds`.
+- One paid request holds a worker for `request_budget(config)`: 525 s with the defaults (120 s payment lifetime, 4 settle calls of 65 s, the pauses, 13 store calls of 10 s). A single settle usually takes under 60 s.
+- The budget assumes a store call under 10 s. `from_url`'s 1 s timeouts keep a call (about 8 round trips) under that. With raised timeouts the budget grows by 13 calls times the difference, for a `RedisStore` over redis-py; a custom store can set `call_budget_seconds`.
 - Use it as the minimum for your server's worker timeout, your proxy's read timeout and the shutdown grace.
 - Proxies and servers must accept a `PAYMENT-SIGNATURE` of 32 KiB (it is about 11 KiB).
-- gunicorn: `--limit-request-field_size 32768` (the default 8190 rejects it) and `--timeout 470`.
-- nginx: `large_client_header_buffers 4 32k;` and `proxy_read_timeout 470s;`.
+- gunicorn: `--limit-request-field_size 32768` (the default 8190 rejects it) and `--timeout 530`.
+- nginx: `large_client_header_buffers 4 32k;` and `proxy_read_timeout 530s;`.
 - uvicorn with `--http h11` (or without httptools) and other servers also have header limits: allow 32 KiB.
 - FastAPI: the blocking facilitator and store calls run on `worker_threads` threads (default 64). That also caps the paid requests in flight at once.
 - More get a fast 503 `busy: if you already paid, do NOT pay again`. Size `worker_threads` to the settles you run at once. The handler runs on the event loop as usual.

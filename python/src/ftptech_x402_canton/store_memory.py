@@ -10,14 +10,15 @@ from . import forksafe
 from .errors import StoreFullError
 from .store import Record, delivered_mark
 
-# A delivered payment holds two entries (record and claim) for 26 hours, so the
-# default admits about 100,000 paid calls per 26 hours on one instance, around
-# 1 MB per 10,000.
+# A delivered payment holds three entries (record, claim and its run, one more
+# per failed run) for 26 hours, so the default admits about 66,000 paid calls per
+# 26 hours on one instance, around 1.5 MB per 10,000. A run of a payment that is
+# never charged lives an hour plus the request budget.
 DEFAULT_MAX_ENTRIES = 200_000
-# What a payment that holds a lock may still add: its record and its claim.
-# ``lock`` admits a payment only with room for both, so a payment that was
-# admitted can always be recorded and claimed.
-LOCK_HEADROOM = 2
+# What a payment that holds a lock may still add: its run, its record and its
+# claim. ``lock`` admits a payment only with room for them, so a payment that was
+# admitted can always be counted, recorded and claimed.
+LOCK_HEADROOM = 3
 # Limits the O(n) scan for expired entries on a full store.
 PURGE_INTERVAL_SECONDS = 1.0
 
@@ -125,7 +126,8 @@ class MemoryStore:
 
     def _has_live_record(self, lock_key: str) -> bool:
         """Whether the payment behind a lock key already has a live record: it was admitted
-        before, and its retry adds at most a lock and one claim, so it needs no admission room."""
+        before, and its retry adds at most a lock, a run and one claim, so it needs no admission
+        room."""
         entry = self._entries.get(_RECORD + lock_key[len(_LOCK) :])
         return entry is not None and self._clock() < entry[1]
 

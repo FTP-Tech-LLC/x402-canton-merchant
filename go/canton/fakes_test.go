@@ -3,6 +3,7 @@ package canton
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 )
@@ -160,7 +161,8 @@ func (r *fakeRedis) loseNextReplies(n int) {
 
 // faultyStore wraps a Store and fails the named operations: "lock", "lockholder",
 // "record" (read), "put" (write), "putSettled", "lockFull" (Lock reports
-// a full memory store), "claim", "claimant", "unclaim". failNext(op, n) fails
+// a full memory store), "claim", "run" (a claim of a handler run), "keep" (a
+// run kept with the record), "claimant", "unclaim", "mark". failNext(op, n) fails
 // only the next n calls.
 type faultyStore struct {
 	Store
@@ -200,7 +202,11 @@ func (s *faultyStore) LockHolder(ctx context.Context, hash string) (string, bool
 }
 
 func (s *faultyStore) MarkDelivered(ctx context.Context, updateID, token string, ttl time.Duration) error {
-	if s.failing("mark") {
+	operation := "mark"
+	if strings.HasPrefix(updateID, "run:") {
+		operation = "keep"
+	}
+	if s.failing(operation) {
 		return errStoreDown
 	}
 	return s.Store.MarkDelivered(ctx, updateID, token, ttl)
@@ -267,7 +273,11 @@ func (s *faultyStore) PutRecord(ctx context.Context, hash string, record Record,
 }
 
 func (s *faultyStore) Claim(ctx context.Context, updateID, token string, ttl time.Duration) (bool, error) {
-	if s.failing("claim") {
+	operation := "claim"
+	if strings.HasPrefix(updateID, "run:") {
+		operation = "run"
+	}
+	if s.failing(operation) {
 		return false, errStoreDown
 	}
 	return s.Store.Claim(ctx, updateID, token, ttl)

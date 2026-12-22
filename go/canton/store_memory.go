@@ -9,20 +9,22 @@ import (
 )
 
 // defaultMemoryMaxEntries bounds the in-memory store. A delivered payment holds
-// two entries (record and claim) for 26 hours, so the default admits about
-// 100,000 paid calls per 26 hours on one instance. An entry costs about 350
-// bytes, so the default bound is around 70 MB.
+// three entries (record, claim and its run, one more per failed run) for 26
+// hours, so the default admits about 66,000 paid calls per 26 hours on one
+// instance. An entry costs about 350 bytes, so the default bound is around 70 MB.
+// A run of a payment that is never charged lives an hour plus the request
+// budget.
 const defaultMemoryMaxEntries = 200_000
 
 // minMemoryMaxEntries is the smallest bound that admits any payment: a lock, a
-// record and a claim.
-const minMemoryMaxEntries = 3
+// run, a record and a claim.
+const minMemoryMaxEntries = 4
 
 const (
-	// lockHeadroom is what a payment that holds a lock may still add: its
-	// record and its claim. Lock admits a payment only with room for both, so a
-	// payment that was admitted can always be recorded and claimed.
-	lockHeadroom = 2
+	// lockHeadroom is what a payment that holds a lock may still add: its run,
+	// its record and its claim. Lock admits a payment only with room for them,
+	// so a payment that was admitted can always be counted, recorded and claimed.
+	lockHeadroom = 3
 	// purgeInterval limits the O(n) scan for expired entries on a full store.
 	purgeInterval = time.Second
 )
@@ -41,8 +43,8 @@ var errMemoryStoreFull = errors.New("memory store is full of live entries")
 type MemoryOption func(*memoryStore)
 
 // WithMaxEntries changes the bound of the in-memory store (default 200,000;
-// values below 3 are raised to 3). Admission of new payments stops at the bound;
-// payments already in flight may take the store up to two entries each above it.
+// values below 4 are raised to 4). Admission of new payments stops at the bound;
+// payments already admitted may still add the runs of their retries above it.
 func WithMaxEntries(entries int) MemoryOption {
 	return func(s *memoryStore) {
 		s.maxEntries = max(entries, minMemoryMaxEntries)
@@ -182,8 +184,8 @@ func (s *memoryStore) setIfAbsent(key, value string, ttl time.Duration, admissio
 }
 
 // hasLiveRecordLocked reports whether the payment behind a lock key already has a
-// live record: it was admitted before, and its retry adds at most a lock and one
-// claim, so it needs no admission room.
+// live record: it was admitted before, and its retry adds at most a lock, a run
+// and one claim, so it needs no admission room.
 func (s *memoryStore) hasLiveRecordLocked(lockKey string) bool {
 	hash := lockKey[len(keyLock):]
 	entry, found := s.entries[keyRecord+hash]

@@ -13,13 +13,17 @@ const (
 	// DefaultFacilitatorURL is FTP's public MainNet facilitator.
 	DefaultFacilitatorURL = "https://facilitator.ftptech.xyz"
 
-	defaultSettleTimeout = 65 * time.Second // one /settle can take about 57 s: 45 s execute + 20 x 600 ms poll
+	defaultSettleTimeout = 65 * time.Second // FTP's facilitator answers a /settle within its 55 s settle deadline plus a last read
 	defaultSettleCalls   = 4
 	defaultSupportedWait = 60 * time.Second
 	defaultExecuteBefore = 120
 	minExecuteBefore     = 1
 	maxExecuteBefore     = 600 // the facilitator's CANTON_X402_TF_MAX_EXECUTE_BEFORE_S default
 	maxMemoBytes         = 256
+	// maxPaymentDeadline is the longest deadline a payment can carry: the payer
+	// sets it, and the facilitator refuses one more than this ahead (its
+	// CANTON_X402_TF_MAX_EXECUTE_BEFORE_S is at most 3600).
+	maxPaymentDeadline = time.Hour
 )
 
 // supportedAttemptTimeout bounds one startup attempt: GET /supported and the

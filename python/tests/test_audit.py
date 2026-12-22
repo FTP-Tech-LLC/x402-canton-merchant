@@ -304,6 +304,73 @@ def test_a_failed_wsgi_write_releases_the_claim_so_the_retry_is_served_once(
     server.close()
 
 
+def test_failed_writes_of_one_payment_run_its_handler_three_times_at_most(
+    facilitator: MockFacilitator,
+) -> None:
+    """Each failed write gives the claim back; resends of the same payment must not buy a handler
+    run each."""
+    runs = 0
+
+    def counting(environ: Any, start_response: Any) -> list[bytes]:
+        nonlocal runs
+        runs += 1
+        start_response("200 OK", [])
+        return [b"PAID"]
+
+    server = inproc.build_server(facilitator)
+    app = CantonWSGIMiddleware(counting, server)
+    with inproc.wsgi_client(server, counting) as client:
+        accepted = inproc.offer_via(client)
+        headers = {"PAYMENT-SIGNATURE": payment_header(accepted, tx_hash(1))}
+        from werkzeug.test import EnvironBuilder
+
+        def broken_start_response(
+            status: str, response_headers: list[tuple[str, str]], exc_info: Any = None
+        ) -> Any:
+            def write(data: bytes) -> None:
+                raise BrokenPipeError("client gone")
+
+            return write
+
+        for _ in range(5):
+            environ = EnvironBuilder(path="/paid", headers=list(headers.items())).get_environ()
+            assert list(app(environ, broken_start_response)) == []
+        assert runs == 3
+        retry = client.get("/paid", headers=headers)
+        assert retry.status_code == 402
+        assert retry.json() == {
+            "error": "payment_already_redeemed",
+            "message": "the content was not delivered, and this payment cannot be served again: "
+            "do NOT pay again",
+        }
+        assert "payment-required" not in retry.headers
+        assert runs == 3
+    assert facilitator.count("/settle") == 1
+    server.close()
+
+
+def test_a_store_failure_when_counting_a_run_runs_nothing(facilitator: MockFacilitator) -> None:
+    spy = SpyStore()
+    server = inproc.build_server(facilitator, store=spy)
+    runs = 0
+
+    def counting(environ: Any, start_response: Any) -> list[bytes]:
+        nonlocal runs
+        runs += 1
+        start_response("200 OK", [])
+        return [b"PAID"]
+
+    with inproc.wsgi_client(server, counting) as client:
+        headers = {"PAYMENT-SIGNATURE": payment_header(inproc.offer_via(client), tx_hash(1))}
+        spy.fail("run", "raise")
+        refused = client.get("/paid", headers=headers)
+        assert refused.status_code == 503
+        assert runs == 0 and facilitator.count("/settle") == 0
+        assert client.get("/paid", headers=headers).status_code == 200
+        assert runs == 1
+    server.close()
+
+
 def test_a_non_oserror_write_failure_is_raised_but_the_claim_is_still_released(
     facilitator: MockFacilitator,
 ) -> None:

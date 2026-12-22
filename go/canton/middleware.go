@@ -140,13 +140,16 @@ func buildGate(ctx context.Context, cfg Config) (*gate, error) {
 	sdkClient := x402http.NewHTTPFacilitatorClient(&x402http.FacilitatorConfig{URL: conf.FacilitatorURL, HTTPClient: &httpClient})
 	client := &facilitatorClient{inner: sdkClient, settleTimeout: conf.SettleTimeout, settleCalls: conf.SettleCalls, logger: conf.Logger}
 	led := newLedger(conf.Store, conf.Logger)
+	scheme := newFTPScheme(led, conf.Logger)
 
-	httpServer, err := startServer(ctx, conf, client, led)
+	httpServer, err := startServer(ctx, conf, client, led, scheme)
 	if err != nil {
 		return nil, err
 	}
 	g := &gate{
 		httpServer:       httpServer,
+		facilitator:      client,
+		scheme:           scheme,
 		ledger:           led,
 		logger:           conf.Logger,
 		routes:           newLooseIndex(conf.routes),
@@ -182,10 +185,10 @@ func (e permanentError) Unwrap() error { return e.err }
 // one retry loop of SupportedWait with a timeout per attempt. The SDK never
 // re-reads /supported after a failed start, so a facilitator that is briefly
 // down or answering 502 at boot is absorbed here.
-func startServer(ctx context.Context, conf resolved, client x402.FacilitatorClient, led *ledger) (*x402http.HTTPServer, error) {
+func startServer(ctx context.Context, conf resolved, client x402.FacilitatorClient, led *ledger, scheme *ftpScheme) (*x402http.HTTPServer, error) {
 	deadline := time.Now().Add(conf.SupportedWait)
 	for attempt := 1; ; attempt++ {
-		httpServer, err := tryStart(ctx, conf, client, led, deadline)
+		httpServer, err := tryStart(ctx, conf, client, led, scheme, deadline)
 		if err == nil {
 			return httpServer, nil
 		}
@@ -215,7 +218,7 @@ type storeUnusable struct{ error }
 
 func (e storeUnusable) Unwrap() error { return e.error }
 
-func tryStart(ctx context.Context, conf resolved, client x402.FacilitatorClient, led *ledger, deadline time.Time) (*x402http.HTTPServer, error) {
+func tryStart(ctx context.Context, conf resolved, client x402.FacilitatorClient, led *ledger, scheme *ftpScheme, deadline time.Time) (*x402http.HTTPServer, error) {
 	// One /supported read per attempt: the SDK is given the answer that was
 	// validated, so a glitch cannot pass our check and then fail the SDK's own.
 	attemptCtx, cancel := context.WithTimeout(ctx, min(supportedAttemptTimeout, max(time.Until(deadline), time.Millisecond)))
@@ -238,7 +241,7 @@ func tryStart(ctx context.Context, conf resolved, client x402.FacilitatorClient,
 		return nil, storeUnusable{fmt.Errorf("payment store not usable: %w", err)}
 	}
 	resourceServer := x402.Newx402ResourceServer(x402.WithFacilitatorClient(pinnedSupported{FacilitatorClient: client, supported: response}))
-	resourceServer.Register(x402.Network(cantonmech.CantonMainnetCAIP2), newFTPScheme(led, conf.Logger))
+	resourceServer.Register(x402.Network(cantonmech.CantonMainnetCAIP2), scheme)
 	httpServer := x402http.Wrappedx402HTTPResourceServer(sdkRoutes(conf.routes), resourceServer)
 	httpServer.RegisterPaywallProvider(cantonPaywall{})
 	if err := httpServer.Initialize(attemptCtx); err != nil {

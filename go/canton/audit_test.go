@@ -357,6 +357,40 @@ func TestFailedWriteReleasesTheClaimSoTheRetryIsServedOnce(t *testing.T) {
 	}
 }
 
+// Each failed write gives the claim back; resends of the same payment must not
+// buy a handler run each.
+func TestFailedWritesOfOnePaymentRunItsHandlerThreeTimesAtMost(t *testing.T) {
+	f := startMock(t)
+	var hits atomic.Int32
+	h := newGate(t, f, okHandler(&hits))
+	sig := signatureFor(t, h, testPreparedTx)
+	for i := 0; i < 5; i++ {
+		broken := newDeadlineRecorder()
+		broken.writeErr = errors.New("write: broken pipe")
+		serveWith(h, broken, sig)
+	}
+	assert.Equal(t, int32(3), hits.Load())
+
+	assertRunsSpent(t, do(h, "GET", "/paid", sig), testUpdateID, true)
+	assert.Equal(t, int32(3), hits.Load())
+	assert.Equal(t, int32(1), f.settleCalls.Load())
+}
+
+func TestAStoreFailureWhenCountingARunRunsNothing(t *testing.T) {
+	f := startMock(t)
+	store := newFaultyStore(NewMemoryStore())
+	var hits atomic.Int32
+	h := newGate(t, f, okHandler(&hits), func(c *Config) { c.Store = store })
+	sig := signatureFor(t, h, testPreparedTx)
+	store.failNext("run", 1)
+	refused := do(h, "GET", "/paid", sig)
+	assert.Equal(t, 503, refused.Code)
+	assert.Equal(t, int32(0), hits.Load())
+	assert.Equal(t, int32(0), f.settleCalls.Load())
+	assert.Equal(t, 200, do(h, "GET", "/paid", sig).Code)
+	assert.Equal(t, int32(1), hits.Load())
+}
+
 // ---------------------------------------------------------------- H3
 
 func TestIdentityIsReadByExactKeyLikeTheSDK(t *testing.T) {
@@ -679,7 +713,7 @@ func TestRequestBudgetIsTheDocumentedFormula(t *testing.T) {
 	cfg := Config{Routes: testRoutes()}
 	want := 120*time.Second + 4*65*time.Second + 3*productionRetryAfterCap + (postVerifyStoreCalls+preLockStoreCalls)*storeCallTimeout
 	assert.Equal(t, want, RequestBudget(cfg))
-	assert.Equal(t, 505*time.Second, RequestBudget(cfg))
+	assert.Equal(t, 565*time.Second, RequestBudget(cfg))
 }
 
 // ---------------------------------------------------------------- M4, M5

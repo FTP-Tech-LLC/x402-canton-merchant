@@ -456,8 +456,8 @@ def test_the_request_budget_follows_the_clients_timeouts() -> None:
     routes = {"GET /x": Route(pay_to=PAY_TO, price=cc("1"))}  # a real client: nothing connects
     defaults = RedisStore.from_url("redis://x", prefix="p:")
     assert (
-        request_budget(Config(routes=routes, store=defaults)) == 465
+        request_budget(Config(routes=routes, store=defaults)) == 525
     )  # the defaults do not change it
     slow = RedisStore.from_url("redis://x", prefix="p:", socket_timeout=3, socket_connect_timeout=5)
     assert slow.call_budget_seconds == 8 * 5
-    assert request_budget(Config(routes=routes, store=slow)) == 465 + 7 * (40 - 10)
+    assert request_budget(Config(routes=routes, store=slow)) == 525 + 13 * (40 - 10)

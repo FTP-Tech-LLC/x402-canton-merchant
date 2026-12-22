@@ -2,7 +2,10 @@ package canton
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -233,6 +236,355 @@ func TestPayerLeavesDuringSettleThenRetryIsServedOnce(t *testing.T) {
 	assert.Equal(t, 402, third.Code)
 	assert.JSONEq(t, `{"error":"payment_already_redeemed"}`, third.Body.String())
 	assert.Equal(t, int32(2), hits.Load())
+}
+
+// leavingHandler answers 200; while leave holds a cancel func, the payer leaves
+// as the handler runs.
+func leavingHandler(hits *atomic.Int32, leave *atomic.Value) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		if cancel, ok := leave.Load().(context.CancelFunc); ok && cancel != nil {
+			cancel()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":42}`))
+	}
+}
+
+// resendAndLeave sends the payment n times, each time leaving while the handler runs.
+func resendAndLeave(h http.Handler, sig string, leave *atomic.Value, n int) {
+	for i := 0; i < n; i++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		leave.Store(cancel)
+		doCtx(ctx, h, "GET", "/paid", sig)
+		cancel()
+	}
+	leave.Store(context.CancelFunc(nil))
+}
+
+// assertRunsSpent checks the final answer once a payment's runs are spent: 402,
+// no offer, no Retry-After. An empty updateID means nothing was charged.
+func assertRunsSpent(t *testing.T, w *httptest.ResponseRecorder, updateID string, charged bool) {
+	t.Helper()
+	assert.Equal(t, 402, w.Code)
+	message := msgRunsSpentUncharged
+	if charged {
+		message = msgRunsSpent
+	}
+	body, _ := json.Marshal(map[string]string{"error": "payment_already_redeemed", "message": message})
+	assert.JSONEq(t, string(body), w.Body.String())
+	receipt := paymentResponse(t, w)
+	assert.Equal(t, errReasonAlreadyRedeemed, receipt["errorReason"])
+	assert.Equal(t, updateID, receipt["transaction"])
+	assert.Empty(t, w.Header().Get(headerPaymentRequired))
+	assert.Empty(t, w.Header().Get(headerRetryAfter))
+}
+
+// The payment is not bound to the request: one settled payment buys three
+// handler runs at most, whatever its resends do.
+func TestResendsOfASettledPaymentThatLeaveMidHandlerRunItThreeTimesAtMost(t *testing.T) {
+	f := startMock(t)
+	first, leaveFirst := context.WithCancel(context.Background())
+	f.settle = func(n int32, w http.ResponseWriter) {
+		if n == 1 {
+			leaveFirst()
+			time.Sleep(30 * time.Millisecond)
+			settleOK(w)
+			return
+		}
+		settleAlreadySettled(w, testUpdateID)
+	}
+	var hits atomic.Int32
+	var leave atomic.Value
+	h := newGate(t, f, leavingHandler(&hits, &leave))
+	sig := signatureFor(t, h, testPreparedTx)
+
+	doCtx(first, h, "GET", "/paid", sig) // settled, the payer gone: the delivery is withheld
+	resendAndLeave(h, sig, &leave, 5)
+	assert.Equal(t, int32(3), hits.Load())
+
+	assertRunsSpent(t, do(h, "GET", "/paid", sig), testUpdateID, true)
+	assert.Equal(t, int32(3), hits.Load())
+	assert.Equal(t, int32(1), f.verifyCalls.Load())
+	assert.Equal(t, int32(1), f.settleCalls.Load())
+}
+
+// Nothing is charged while the payer leaves before settle, and the same
+// signature passes /verify again: the runs are counted all the same.
+func TestResendsOfAnUnsettledPaymentThatLeaveMidHandlerRunItThreeTimesAtMost(t *testing.T) {
+	f := startMock(t)
+	var hits atomic.Int32
+	var leave atomic.Value
+	h := newGate(t, f, leavingHandler(&hits, &leave))
+	sig := signatureFor(t, h, testPreparedTx)
+	resendAndLeave(h, sig, &leave, 5)
+	assert.Equal(t, int32(3), hits.Load())
+	assert.Equal(t, int32(0), f.settleCalls.Load())
+	assertRunsSpent(t, do(h, "GET", "/paid", sig), "", false)
+	assert.Equal(t, int32(3), hits.Load())
+}
+
+// /settle committed but every answer was lost: each retry asks /settle again
+// with the same bytes before the handler runs, so the outcome is learned and
+// the runs are counted.
+func TestTheRetryOfAnUnknownOutcomeAsksSettleBeforeTheHandler(t *testing.T) {
+	f := startMock(t)
+	var committed atomic.Bool
+	f.settle = func(_ int32, w http.ResponseWriter) {
+		if !committed.Load() {
+			settlePending(w, "") // the submission commits, the answer stays pending
+			return
+		}
+		settleAlreadySettled(w, testUpdateID)
+	}
+	var hits atomic.Int32
+	var leave atomic.Value
+	h := newGate(t, f, leavingHandler(&hits, &leave), func(c *Config) { c.SettleCalls = 2 })
+	sig := signatureFor(t, h, testPreparedTx)
+	require.Equal(t, 503, do(h, "GET", "/paid", sig).Code)
+	settles := f.settleCalls.Load()
+	committed.Store(true)
+
+	resendAndLeave(h, sig, &leave, 4)
+	assert.Equal(t, int32(3), hits.Load())
+	assert.Equal(t, settles+1, f.settleCalls.Load(), "asked once, then recorded as settled")
+	assertRunsSpent(t, do(h, "GET", "/paid", sig), testUpdateID, true)
+	assert.Equal(t, int32(3), hits.Load())
+}
+
+func TestAPayerGoneBeforeTheHandlerStillLearnsTheOutcomeAndSpendsNoRun(t *testing.T) {
+	f := startMock(t)
+	var committed atomic.Bool
+	gone, leave := context.WithCancel(context.Background())
+	f.settle = func(_ int32, w http.ResponseWriter) {
+		if !committed.Load() {
+			settlePending(w, "")
+			return
+		}
+		leave() // the payer leaves while /settle is asked
+		settleAlreadySettled(w, testUpdateID)
+	}
+	var hits atomic.Int32
+	h := newGate(t, f, okHandler(&hits), func(c *Config) { c.SettleCalls = 2 })
+	sig := signatureFor(t, h, testPreparedTx)
+	require.Equal(t, 503, do(h, "GET", "/paid", sig).Code)
+	settles := f.settleCalls.Load()
+	committed.Store(true)
+
+	assert.Equal(t, 503, doCtx(gone, h, "GET", "/paid", sig).Code)
+	assert.Equal(t, settles+1, f.settleCalls.Load(), "asked although the payer left")
+	assert.Equal(t, int32(1), hits.Load(), "nothing ran for a payer who was gone")
+	assert.Equal(t, 200, do(h, "GET", "/paid", sig).Code)
+	assert.Equal(t, int32(2), hits.Load())
+	assert.Equal(t, settles+1, f.settleCalls.Load())
+}
+
+func TestAPayerGoneBeforeTheHandlerSpendsNoRun(t *testing.T) {
+	f := startMock(t)
+	first, leaveFirst := context.WithCancel(context.Background())
+	f.settle = func(n int32, w http.ResponseWriter) {
+		if n == 1 {
+			leaveFirst()
+			settleOK(w)
+			return
+		}
+		settleAlreadySettled(w, testUpdateID)
+	}
+	var hits atomic.Int32
+	h := newGate(t, f, okHandler(&hits))
+	sig := signatureFor(t, h, testPreparedTx)
+	doCtx(first, h, "GET", "/paid", sig) // settled, the payer gone: the delivery is withheld
+	for i := 0; i < 3; i++ {
+		gone, leave := context.WithCancel(context.Background())
+		leave()
+		assert.Equal(t, 503, doCtx(gone, h, "GET", "/paid", sig).Code)
+	}
+	assert.Equal(t, int32(1), hits.Load(), "nothing ran for a payer who was gone")
+	assert.Equal(t, 200, do(h, "GET", "/paid", sig).Code)
+	assert.Equal(t, int32(2), hits.Load())
+}
+
+// answersInTurn answers each run with the next status of statuses.
+func answersInTurn(hits *atomic.Int32, statuses ...int) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		status := statuses[min(int(hits.Add(1)), len(statuses))-1]
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(`{"data":42}`))
+	}
+}
+
+func TestA429FromTheMerchantDoesNotSpendARun(t *testing.T) {
+	f := startMock(t)
+	var hits atomic.Int32
+	h := newGate(t, f, answersInTurn(&hits, 429, 429, 429, 429, 502, 502, 502, 200))
+	sig := signatureFor(t, h, testPreparedTx)
+	var codes []int
+	for i := 0; i < 8; i++ {
+		codes = append(codes, do(h, "GET", "/paid", sig).Code)
+	}
+	assert.Equal(t, []int{429, 429, 429, 429, 502, 502, 502, 402}, codes, "the 429s spent nothing; the 502s spent all")
+	assert.Equal(t, int32(7), hits.Load())
+}
+
+func TestA429OnTheRetryOfAWithheldPaymentIs503AndSpendsNoRun(t *testing.T) {
+	f := startMock(t)
+	first, leaveFirst := context.WithCancel(context.Background())
+	f.settle = func(n int32, w http.ResponseWriter) {
+		if n == 1 {
+			leaveFirst()
+			settleOK(w)
+			return
+		}
+		settleAlreadySettled(w, testUpdateID)
+	}
+	var hits atomic.Int32
+	h := newGate(t, f, answersInTurn(&hits, 200, 429, 429, 429, 429, 502, 502, 200))
+	sig := signatureFor(t, h, testPreparedTx)
+	doCtx(first, h, "GET", "/paid", sig) // run 1: settled, the payer gone: withheld
+	var codes []int
+	for i := 0; i < 5; i++ {
+		codes = append(codes, do(h, "GET", "/paid", sig).Code) // the 429s, then run 2
+	}
+	assert.Equal(t, []int{503, 503, 503, 503, 503}, codes)
+	assertRunsSpent(t, do(h, "GET", "/paid", sig), testUpdateID, true) // run 3: no run is left for a retry
+	assertRunsSpent(t, do(h, "GET", "/paid", sig), testUpdateID, true)
+	assert.Equal(t, int32(7), hits.Load())
+}
+
+// Two upstream failures, then the third run settles with an unknown outcome: no
+// run is left, so the payer is not told to retry.
+func TestTheAnswerOnTheLastRunIsTheFinalOne(t *testing.T) {
+	f := startMock(t)
+	var committed atomic.Bool
+	f.settle = func(_ int32, w http.ResponseWriter) {
+		if !committed.Load() {
+			settlePending(w, "")
+			return
+		}
+		settleAlreadySettled(w, testUpdateID)
+	}
+	var hits atomic.Int32
+	h := newGate(t, f, answersInTurn(&hits, 502, 502, 200), func(c *Config) { c.SettleCalls = 2 })
+	sig := signatureFor(t, h, testPreparedTx)
+	assert.Equal(t, 502, do(h, "GET", "/paid", sig).Code)
+	assert.Equal(t, 502, do(h, "GET", "/paid", sig).Code)
+	assertRunsSpent(t, do(h, "GET", "/paid", sig), "", true)
+	committed.Store(true)
+	assertRunsSpent(t, do(h, "GET", "/paid", sig), testUpdateID, true)
+	assert.Equal(t, int32(3), hits.Load())
+}
+
+func TestTwoGatesOnOneRedisShareTheRuns(t *testing.T) {
+	f := startMock(t)
+	redis := newFakeRedis()
+	var hits atomic.Int32
+	shared := func(c *Config) { c.Store = NewRedisStore(redis, "x:") }
+	a := newGate(t, f, answersInTurn(&hits, 502), shared)
+	b := newGate(t, f, answersInTurn(&hits, 502), shared)
+	sig := signatureFor(t, a, testPreparedTx)
+	var codes []int
+	for _, h := range []http.Handler{a, b, a, b, a} {
+		codes = append(codes, do(h, "GET", "/paid", sig).Code)
+	}
+	assert.Equal(t, []int{502, 502, 502, 402, 402}, codes)
+	assert.Equal(t, int32(3), hits.Load())
+}
+
+func TestARunLivesTheLongestPaymentDeadlineUntilThePaymentIsRecorded(t *testing.T) {
+	f := startMock(t)
+	redis := newFakeRedis()
+	var hits atomic.Int32
+	h := newGate(t, f, answersInTurn(&hits, 404, 200), func(c *Config) { c.Store = NewRedisStore(redis, "x:") })
+	unpaid := signatureFor(t, h, testPreparedTx)
+	paid := signatureFor(t, h, strings.Repeat("cd", 32))
+	assert.Equal(t, 404, do(h, "GET", "/paid", unpaid).Code) // verified, never charged
+	assert.Equal(t, 200, do(h, "GET", "/paid", paid).Code)
+	budget := 120*time.Second + 4*65*time.Second + 3*retryAfterCap + postVerifyStoreCalls*storeCallTimeout
+	short := time.Hour + budget
+	redis.mu.Lock()
+	defer redis.mu.Unlock()
+	assert.Equal(t, short, redis.ttls["x:claimed:"+runKey(testPreparedTx, 1)], "the longest deadline plus the request budget")
+	assert.Equal(t, recordTTL, redis.ttls["x:claimed:"+runKey(strings.Repeat("cd", 32), 1)], "kept with the record")
+}
+
+func TestRunsOfPaymentsNeverChargedFreeTheMemoryStoreWhenTheyLapse(t *testing.T) {
+	f := startMock(t)
+	clock := newClock()
+	store := NewMemoryStore(WithMaxEntries(30), withClock(clock.Now))
+	var hits atomic.Int32
+	h := newGate(t, f, func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.URL.Query().Get("id") == "missing" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":42}`))
+	}, func(c *Config) { c.Store = store })
+	codes := map[int]int{}
+	for i := 1; i <= 30; i++ {
+		codes[do(h, "GET", "/paid?id=missing", signatureFor(t, h, fmt.Sprintf("%064x", i))).Code]++
+	}
+	assert.Equal(t, map[int]int{404: 27, 503: 3}, codes, "lock, run, record and claim per payment")
+	assert.Equal(t, int32(0), f.settleCalls.Load())
+	clock.Advance(time.Hour + RequestBudget(Config{Routes: testRoutes()}))
+	assert.Equal(t, 200, do(h, "GET", "/paid", signatureFor(t, h, fmt.Sprintf("%064x", 999))).Code, "the runs lapsed")
+}
+
+// The payer sets the deadline, and a facilitator accepts one up to an hour ahead
+// whatever the route asks: the runs must outlive it.
+func TestAShortRouteKeepsTheRunsWhileALongerPaymentDeadlineStillVerifies(t *testing.T) {
+	f := startMock(t)
+	clock := newClock()
+	var hits atomic.Int32
+	h := newGate(t, f, answersInTurn(&hits, 502), func(c *Config) {
+		c.Store = NewMemoryStore(withClock(clock.Now))
+		route := c.Routes["GET /paid"]
+		route.ExecuteBeforeSeconds = 60
+		c.Routes = map[string]Route{"GET /paid": route}
+	})
+	sig := signatureFor(t, h, testPreparedTx)
+	var codes []int
+	for i := 0; i < 4; i++ {
+		codes = append(codes, do(h, "GET", "/paid", sig).Code)
+	}
+	clock.Advance(time.Hour - time.Second) // a payment signed with an hour's deadline still verifies
+	for i := 0; i < 4; i++ {
+		codes = append(codes, do(h, "GET", "/paid", sig).Code)
+	}
+	assert.Equal(t, []int{502, 502, 502, 402, 402, 402, 402, 402}, codes)
+	assert.Equal(t, int32(3), hits.Load())
+}
+
+// Run 1 is taken before the record is written: it is kept with the record, so
+// it cannot come back while the record lives.
+func TestTheRunsOfARecordedPaymentLapseWithItsRecord(t *testing.T) {
+	f := startMock(t)
+	clock := newClock()
+	first, leaveFirst := context.WithCancel(context.Background())
+	f.settle = func(n int32, w http.ResponseWriter) {
+		if n == 1 {
+			leaveFirst()
+			settleOK(w)
+			return
+		}
+		settleAlreadySettled(w, testUpdateID)
+	}
+	var hits atomic.Int32
+	var leave atomic.Value
+	h := newGate(t, f, func(w http.ResponseWriter, r *http.Request) {
+		if hits.Load() == 0 {
+			clock.Advance(2 * time.Minute) // the first run takes two minutes
+		}
+		leavingHandler(&hits, &leave)(w, r)
+	}, func(c *Config) { c.Store = NewMemoryStore(withClock(clock.Now)) })
+	sig := signatureFor(t, h, testPreparedTx)
+	doCtx(first, h, "GET", "/paid", sig) // run 1: settled, the payer gone: withheld
+	resendAndLeave(h, sig, &leave, 2)    // runs 2 and 3
+	assertRunsSpent(t, do(h, "GET", "/paid", sig), testUpdateID, true)
+	clock.Advance(recordTTL - time.Minute)
+	assertRunsSpent(t, do(h, "GET", "/paid", sig), testUpdateID, true)
+	assert.Equal(t, int32(3), hits.Load())
 }
 
 func TestSettledButUndeliveredIsServedAfterTheDeadlineWithoutVerify(t *testing.T) {

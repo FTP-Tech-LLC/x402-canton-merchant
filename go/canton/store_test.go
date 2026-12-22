@@ -142,6 +142,19 @@ func TestStoreContract(t *testing.T) {
 			_, found, _ = store.Claimant(ctx, "u1")
 			assert.False(t, found, "the claim lives 26 h")
 		})
+		t.Run(name+"/mark delivered overwrites whatever the key holds, with the ttl given", func(t *testing.T) {
+			// The gate keeps a payment's runs, taken by earlier requests, with its record through it.
+			clock := newClock()
+			store := factory(t, clock)
+			taken, err := store.Claim(ctx, runKey("h", 1), "earlier", time.Minute)
+			require.NoError(t, err)
+			require.True(t, taken)
+			require.NoError(t, store.MarkDelivered(ctx, runKey("h", 1), "later", time.Hour))
+			clock.Advance(time.Minute + time.Second)
+			holder, found, _ := store.Claimant(ctx, runKey("h", 1))
+			assert.True(t, found, "it lives the new ttl")
+			assert.Equal(t, deliveredMark("later"), holder)
+		})
 		for _, kind := range []string{"claim", "lock"} {
 			t.Run(name+"/"+kind+" is atomic under concurrency", func(t *testing.T) {
 				store := factory(t, newClock())
@@ -170,15 +183,18 @@ func TestStoreContract(t *testing.T) {
 	}
 }
 
-func TestMemoryStoreAdmitsAPaymentOnlyWithRoomForItsRecordAndClaim(t *testing.T) {
+func TestMemoryStoreAdmitsAPaymentOnlyWithRoomForItsRunRecordAndClaim(t *testing.T) {
 	ctx := context.Background()
-	store := NewMemoryStore(WithMaxEntries(6), withClock(newClock().Now))
-	// Two admitted payments take lock + record + claim each: exactly 6 entries.
+	store := NewMemoryStore(WithMaxEntries(8), withClock(newClock().Now))
+	// Two admitted payments take lock + run + record + claim each: exactly 8 entries.
 	for i := 0; i < 2; i++ {
 		hash, update := fmt.Sprintf("h%d", i), fmt.Sprintf("u%d", i)
 		ok, err := store.Lock(ctx, hash, "tok", time.Minute)
 		require.NoError(t, err)
 		require.True(t, ok)
+		ran, err := store.Claim(ctx, runKey(hash, 1), "tok", time.Minute)
+		require.NoError(t, err)
+		require.True(t, ran)
 		require.NoError(t, store.PutRecord(ctx, hash, Record{State: StateSettled, UpdateID: update}, recordTTL))
 		claimed, err := store.Claim(ctx, update, "tok", recordTTL)
 		require.NoError(t, err)
@@ -194,10 +210,10 @@ func TestMemoryStoreAdmitsAPaymentOnlyWithRoomForItsRecordAndClaim(t *testing.T)
 
 func TestMemoryStoreNeverRefusesTheRecordOrClaimOfAnAdmittedPayment(t *testing.T) {
 	ctx := context.Background()
-	store := NewMemoryStore(WithMaxEntries(3), withClock(newClock().Now))
+	store := NewMemoryStore(WithMaxEntries(4), withClock(newClock().Now))
 	ok, err := store.Lock(ctx, "h", "tok", time.Minute)
 	require.NoError(t, err)
-	require.True(t, ok, "room for lock, record and claim")
+	require.True(t, ok, "room for lock, run, record and claim")
 	// Other payments crowd the store while this one works.
 	for i := 0; i < 10; i++ {
 		_, _ = store.Claim(ctx, fmt.Sprintf("other%d", i), "t", recordTTL)

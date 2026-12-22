@@ -56,7 +56,10 @@ type Record struct {
 // (a client library that re-sends a write after a lost reply would otherwise
 // make the owner wait out the TTL); the gate also reads the holder back when a
 // lock is refused. Unlock and Unclaim must delete only when the stored token equals the
-// one given. Records and claims must live for the ttl given, at least.
+// one given. MarkDelivered must overwrite whatever the key holds, with the ttl
+// given, like a plain SET: the gate also keeps a payment's run claims, taken by
+// earlier requests with other tokens, as long as its record through it. Records
+// and claims must live for the ttl given, at least.
 //
 // A Store never evicts a live lock, record or claim to make room: when it is
 // full it returns an error, and the gate answers 503.
@@ -80,7 +83,8 @@ type Store interface {
 	// Unclaim releases a claim when token still owns it.
 	Unclaim(ctx context.Context, updateID, token string) error
 	// MarkDelivered rewrites the claim of token to the delivered mark once the
-	// response reached the client. Only a marked claim is a confirmed delivery.
+	// response reached the client, whatever the key holds, with the given ttl.
+	// Only a marked claim is a confirmed delivery.
 	MarkDelivered(ctx context.Context, updateID, token string, ttl time.Duration) error
 }
 

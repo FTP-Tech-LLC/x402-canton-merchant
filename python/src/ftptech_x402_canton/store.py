@@ -10,6 +10,9 @@ from typing import Protocol
 #: its own record for 24 hours; 26 hours leaves a margin.
 RECORD_TTL_SECONDS = 26 * 3600
 
+#: Handler runs one payment can buy: the first request and two resends of it.
+RUN_BUDGET = 3
+
 STATE_ATTEMPT = "attempt"  # /settle was about to be called, or its outcome is unknown
 STATE_SETTLED = "settled"  # the facilitator reported the payment settled
 
@@ -80,8 +83,11 @@ class Store(Protocol):
 
     ``lock`` and ``claim`` must be atomic (of two concurrent calls with the same
     key exactly one returns True). ``unlock`` and ``unclaim`` must delete only
-    when the stored token equals the one given (compare-and-delete). Records and
-    claims must live for the given ttl at least. A failing call raises.
+    when the stored token equals the one given (compare-and-delete).
+    ``mark_delivered`` must overwrite whatever the key holds, with the given ttl,
+    like a plain ``SET``: the gate also keeps a payment's run claims, taken by
+    earlier requests with other tokens, as long as its record through it. Records
+    and claims must live for the given ttl at least. A failing call raises.
 
     A store never evicts a live lock, record or claim to make room: when it is
     full it raises ``StoreFullError`` from ``lock`` and the gate answers 503.
@@ -106,5 +112,6 @@ class Store(Protocol):
     def unclaim(self, update_id: str, token: str) -> None: ...
 
     def mark_delivered(self, update_id: str, token: str, ttl: float) -> None:
-        """Rewrite the claim of ``token`` to its delivered mark (``delivered:<token>``)."""
+        """Rewrite the claim of ``token`` to its delivered mark (``delivered:<token>``), whatever
+        the key holds, with the given ttl."""
         ...

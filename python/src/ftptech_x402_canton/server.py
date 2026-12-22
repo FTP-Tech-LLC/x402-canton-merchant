@@ -97,6 +97,7 @@ class CantonServer:
         }
         self.gate = Gate(self._resolved, self.ledger, self.registry, lifetimes)
         self.gate.on_paid_request = self.ensure_process_resources
+        self.gate.facilitator = self.facilitator
         self._executor: ThreadPoolExecutor | None = None
         self._executor_pid = 0
         self._ready = False
