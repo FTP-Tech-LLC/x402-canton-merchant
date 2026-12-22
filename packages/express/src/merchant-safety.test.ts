@@ -9,8 +9,11 @@ import type { AddressInfo } from "node:net";
 import request from "supertest";
 import express5 from "express";
 import {
+  HEADER_PAYMENT_REQUIRED_V2,
+  HEADER_PAYMENT_RESPONSE_V2,
   HEADER_PAYMENT_SIGNATURE_V2,
   createInMemoryRedeemedStore,
+  decodeBase64Json,
   encodeBase64Json,
   type PaymentRequirements,
 } from "@ftptech/x402-canton-core";
@@ -148,7 +151,7 @@ describe.each([
     }
   });
 
-  it("a connection that drops after the handler started gets the payment back once: at most two runs", async () => {
+  it("a connection that drops after the handler started gets the payment back twice: three runs at most", async () => {
     const id = `upd-gone-handler-${++seq}`;
     const fetch = facilitator(id);
     const redeemed = createInMemoryRedeemedStore();
@@ -169,17 +172,19 @@ describe.each([
       first.socket.destroy();
       await sleep(150);
       expect(served).toBe(1);
-      // The retry a proxy timeout calls for runs again, once.
+      // The retries a proxy timeout calls for run again, twice.
       started = () => {};
-      const second = await rawPaidGet(app);
-      await sleep(30);
-      second.socket.destroy();
-      await sleep(150);
-      second.server.close();
-      expect(served).toBe(2);
+      for (let i = 0; i < 2; i++) {
+        const again = await rawPaidGet(app);
+        await sleep(30);
+        again.socket.destroy();
+        await sleep(150);
+        again.server.close();
+      }
+      expect(served).toBe(3);
       const replay = await request(app).get("/api/data").set(HEADER_PAYMENT_SIGNATURE_V2, signature);
       expect(replay.status).toBe(402);
-      expect(served).toBe(2);
+      expect(served).toBe(3);
     } finally {
       first.server.close();
     }
@@ -199,6 +204,152 @@ describe.each([
     });
     expect((await request(app).get("/api/data").set(HEADER_PAYMENT_SIGNATURE_V2, signature)).status).toBe(502);
     expect((await request(app).get("/api/data").set(HEADER_PAYMENT_SIGNATURE_V2, signature)).status).toBe(200);
+  });
+
+  const failures: [string, (res: express5.Response) => void][] = [
+    ["answers 502", (res) => res.status(502).json({ error: "upstream down" })],
+    [
+      "throws",
+      () => {
+        throw new Error("database down");
+      },
+    ],
+  ];
+  it.each(failures)("a handler that %s on every try gets the payment back twice: three runs at most", async (_l, fail) => {
+    const fetch = facilitator(`upd-5xx-again-${++seq}`);
+    let calls = 0;
+    const app = express();
+    app.use(gate(fetch));
+    app.get("/api/data", (_req, res) => {
+      calls++;
+      fail(res);
+    });
+    const statuses: number[] = [];
+    for (let i = 0; i < 5; i++) {
+      statuses.push((await request(app).get("/api/data").set(HEADER_PAYMENT_SIGNATURE_V2, signature)).status);
+      await sleep(10);
+    }
+    expect(statuses).toEqual([statuses[0], statuses[0], statuses[0], 402, 402]);
+    expect(statuses[0]).toBeGreaterThanOrEqual(500);
+    expect(calls).toBe(3);
+  });
+
+  it("a handler mounted with app.use runs three times at most, whatever it answers", async () => {
+    const fetch = facilitator(`upd-use-${++seq}`);
+    let calls = 0;
+    const app = express();
+    app.use(gate(fetch));
+    app.use("/api/data", (req, res) => {
+      calls++;
+      if (req.query.fail === "5xx") res.status(502).json({ error: "upstream" });
+      else if (req.query.fail === "4xx") res.status(404).json({ error: "no such record" });
+      else res.json({ data: "premium-payload" });
+    });
+    const statuses: number[] = [];
+    for (const q of ["?fail=5xx", "?fail=4xx", "?fail=5xx", ""]) {
+      statuses.push((await request(app).get(`/api/data${q}`).set(HEADER_PAYMENT_SIGNATURE_V2, signature)).status);
+      await sleep(10);
+    }
+    expect(statuses).toEqual([502, 404, 502, 402]);
+    expect(calls).toBe(3);
+  });
+
+  it("processes that share one redeemed store share the three runs", async () => {
+    const redeemed = createInMemoryRedeemedStore();
+    const id = `upd-shared-${++seq}`;
+    let calls = 0;
+    const apps = [];
+    for (let p = 0; p < 3; p++) {
+      vi.resetModules();
+      const { cantonPaymentMiddleware: fresh } = await import("./index.js");
+      const app = express();
+      app.use(
+        fresh({
+          routes: { "GET /api/data": { accepts: [requirements()] } },
+          facilitatorUrl: "http://fac.test",
+          fetch: facilitator(id) as unknown as typeof globalThis.fetch,
+          redeemed,
+        })
+      );
+      app.get("/api/data", (_req, res) => {
+        calls++;
+        res.status(502).json({ error: "upstream" });
+      });
+      apps.push(app);
+    }
+    const statuses: number[] = [];
+    for (const app of [...apps, ...apps]) {
+      statuses.push((await request(app).get("/api/data").set(HEADER_PAYMENT_SIGNATURE_V2, signature)).status);
+      await sleep(10);
+    }
+    expect(statuses).toEqual([502, 502, 502, 402, 402, 402]);
+    expect(calls).toBe(3);
+  });
+
+  it("a 429 written in parts still calls the handler's write and end callbacks", async () => {
+    const fetch = facilitator(`upd-429-cb-${++seq}`);
+    const app = express();
+    app.use(gate(fetch));
+    let calledBack = 0;
+    app.get("/api/data", (_req, res) => {
+      res.status(429);
+      res.write("slow ", () => calledBack++);
+      res.end("down", () => calledBack++);
+    });
+    const r = await request(app).get("/api/data").set(HEADER_PAYMENT_SIGNATURE_V2, signature);
+    expect(r.status).toBe(503);
+    expect(r.body).toEqual({ error: "the merchant is rate limiting: do NOT pay again; retry the same payment" });
+    await sleep(10);
+    expect(calledBack).toBe(2);
+  });
+
+  it("a 429 after settlement is a 503 to retry the same payment, and spends no run", async () => {
+    const id = `upd-429-${++seq}`;
+    const fetch = facilitator(id);
+    const answers = [429, 429, 429, 429, 502, 502, 502, 200];
+    let calls = 0;
+    const app = express();
+    app.use(gate(fetch));
+    app.get("/api/data", (_req, res) => {
+      res.set("X-Leak", "1").status(answers[calls++] as number).json({ error: "slow down" });
+    });
+    const responses: request.Response[] = [];
+    for (let i = 0; i < answers.length; i++) {
+      responses.push(await request(app).get("/api/data").set(HEADER_PAYMENT_SIGNATURE_V2, signature));
+      await sleep(10);
+    }
+    expect(responses.map((r) => r.status)).toEqual([503, 503, 503, 503, 502, 502, 502, 402]);
+    const limited = responses[0] as request.Response;
+    expect(limited.body).toEqual({ error: "the merchant is rate limiting: do NOT pay again; retry the same payment" });
+    expect(limited.headers["retry-after"]).toBe("3");
+    expect(limited.headers["cache-control"]).toBe("no-store");
+    expect(limited.headers["x-leak"]).toBeUndefined();
+    const receipt = decodeBase64Json<{ success?: boolean; errorReason?: string; transaction?: string }>(
+      limited.headers[HEADER_PAYMENT_RESPONSE_V2.toLowerCase()] as string
+    );
+    expect(receipt).toMatchObject({ success: false, errorReason: "settlement_pending", transaction: id });
+    expect(calls).toBe(7);
+  });
+
+  it("the answer after the last run carries the updateId and no offer", async () => {
+    const id = `upd-final-${++seq}`;
+    const fetch = facilitator(id);
+    const app = express();
+    app.use(gate(fetch));
+    app.get("/api/data", (_req, res) => {
+      res.json({ data: "premium-payload" });
+    });
+    expect((await request(app).get("/api/data").set(HEADER_PAYMENT_SIGNATURE_V2, signature)).status).toBe(200);
+    const replay = await request(app).get("/api/data").set(HEADER_PAYMENT_SIGNATURE_V2, signature);
+    expect(replay.status).toBe(402);
+    expect(replay.body).toEqual({ error: "payment_already_redeemed", message: "this payment cannot be served again" });
+    expect(replay.headers[HEADER_PAYMENT_REQUIRED_V2.toLowerCase()]).toBeUndefined();
+    expect(replay.headers["retry-after"]).toBeUndefined();
+    expect(replay.headers["cache-control"]).toBe("no-store");
+    const receipt = decodeBase64Json<{ success?: boolean; errorReason?: string; transaction?: string }>(
+      replay.headers[HEADER_PAYMENT_RESPONSE_V2.toLowerCase()] as string
+    );
+    expect(receipt).toMatchObject({ success: false, errorReason: "payment_already_redeemed", transaction: id });
   });
 
   it.each([

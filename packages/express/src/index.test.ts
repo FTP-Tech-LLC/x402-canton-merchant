@@ -1561,12 +1561,15 @@ describe("one payment, one delivery (settle replay)", () => {
 
     const replay = await request(app).get("/api/data").set(HEADER_PAYMENT_SIGNATURE_V2, hdr);
     expect(replay.status).toBe(402);
-    // 402 and not 500: "already redeemed, pay again for another" IS the x402
-    // answer, and it leaves an honest client able to buy a second unit.
-    const required = decodeBase64Json<{ error?: string }>(
-      replay.headers[HEADER_PAYMENT_REQUIRED_V2.toLowerCase()] as string
+    // 402 and not 500, but without an offer: a client must not pay again from
+    // it. A second unit is bought with a fresh request and a new payment.
+    expect(replay.body).toEqual({ error: "payment_already_redeemed", message: "this payment cannot be served again" });
+    expect(replay.headers[HEADER_PAYMENT_REQUIRED_V2.toLowerCase()]).toBeUndefined();
+    expect(replay.headers["retry-after"]).toBeUndefined();
+    const receipt = decodeBase64Json<{ errorReason?: string; transaction?: string }>(
+      replay.headers[HEADER_PAYMENT_RESPONSE_V2.toLowerCase()] as string
     );
-    expect(required.error).toBe("payment_already_redeemed");
+    expect(receipt).toMatchObject({ errorReason: "payment_already_redeemed", transaction: "1220-same-update-id" });
   });
 
   it("a DIFFERENT payment (different updateId) is unaffected", async () => {
@@ -2248,8 +2251,8 @@ describe("content served by middleware keeps the ticket spent", () => {
   }
 
   function redeemedError(res: request.Response): string | undefined {
-    const h = res.headers[HEADER_PAYMENT_REQUIRED_V2.toLowerCase()] as string | undefined;
-    return h ? decodeBase64Json<{ error?: string }>(h).error : undefined;
+    const h = res.headers[HEADER_PAYMENT_RESPONSE_V2.toLowerCase()] as string | undefined;
+    return h ? decodeBase64Json<{ errorReason?: string }>(h).errorReason : undefined;
   }
 
   it("app.use(path, fn): served once, the replay is refused", async () => {

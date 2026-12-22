@@ -261,9 +261,9 @@ func TestFreshPaymentOnAFullStoreIsStillToldNothingWasCharged(t *testing.T) {
 	assert.Contains(t, w.Body.String(), "nothing was charged")
 }
 
-func TestMemoryBoundBelowThreeIsRaisedSoAPaymentCanBeAdmitted(t *testing.T) {
+func TestMemoryBoundBelowFourIsRaisedSoAPaymentCanBeAdmitted(t *testing.T) {
 	store := NewMemoryStore(WithMaxEntries(1)).(*memoryStore)
-	assert.Equal(t, 3, store.maxEntries)
+	assert.Equal(t, 4, store.maxEntries)
 	ok, err := store.Lock(context.Background(), "h", "t", time.Minute)
 	require.NoError(t, err)
 	assert.True(t, ok)
@@ -403,7 +403,7 @@ func TestStartupRefusesAnUnusableStore(t *testing.T) {
 
 func TestRequestBudgetStaysPositiveForAnInvalidConfig(t *testing.T) {
 	assert.Positive(t, RequestBudget(Config{Routes: testRoutes(), SettleCalls: -3}))
-	assert.Equal(t, 505*time.Second, RequestBudget(Config{Routes: testRoutes()}), "defaults: 120+4x65+3x5+11 store windows of 10 s")
+	assert.Equal(t, 565*time.Second, RequestBudget(Config{Routes: testRoutes()}), "defaults: 120+4x65+3x5+17 store windows of 10 s")
 }
 
 func TestShortSettleTimeoutIsWarnedAbout(t *testing.T) {

@@ -36,6 +36,8 @@ const (
 	msgNoHash             = "payment header carries no valid preparedTxHash"
 	msgPayerLeft          = "payer left before settle: nothing was charged; retry the same payment"
 	msgInvalidStatus      = "paid handler wrote an invalid status; nothing was charged"
+	msgRunsSpent          = "the content was not delivered, and this payment cannot be served again: do NOT pay again"
+	msgRunsSpentUncharged = "nothing was charged, and this payment cannot be served again"
 )
 
 // gateAllowedHeaders are the only headers a gate-made error response keeps.

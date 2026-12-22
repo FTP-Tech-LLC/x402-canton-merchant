@@ -53,6 +53,16 @@ type requestState struct {
 	redeemed      bool   // the updateId was already delivered
 	redeemedTx    string
 	claimedTx     string // updateId this request claimed, released if the write fails
+	run           int    // the handler run this request took, given back on a 429
+	runShort      bool   // the run was taken before the payment had a record
+	// runTTL is how long a run of a payment with no record lives: the longest
+	// deadline a payment can carry (the gate cannot read the payment's own) plus
+	// the request budget.
+	runTTL time.Duration
+
+	// payload and requirements are the bytes of the payment, kept for the /settle
+	// an unknown outcome asks before the handler runs.
+	payload, requirements []byte
 
 	handlerHeader http.Header
 }
@@ -196,6 +206,30 @@ func (s *requestState) isVerified() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.verified
+}
+
+func (s *requestState) setPaymentBytes(payload, requirements []byte) {
+	s.mu.Lock()
+	s.payload, s.requirements = payload, requirements
+	s.mu.Unlock()
+}
+
+func (s *requestState) paymentBytes() (payload, requirements []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.payload, s.requirements
+}
+
+// takeShortRun reports the run to keep with the record once, if it was taken
+// before the payment had one.
+func (s *requestState) takeShortRun() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.runShort {
+		return 0
+	}
+	s.runShort = false
+	return s.run
 }
 
 func (s *requestState) markNotCharged(message string) {

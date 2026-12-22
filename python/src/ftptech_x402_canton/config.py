@@ -15,7 +15,7 @@ import httpx
 from .errors import CantonConfigError
 from .mechanisms.canton import CANTON_MAINNET_CAIP2, SCHEME_EXACT
 from .price import Price
-from .store import Store
+from .store import RUN_BUDGET, Store
 
 #: FTP's public MainNet facilitator.
 DEFAULT_FACILITATOR_URL = "https://facilitator.ftptech.xyz"
@@ -24,8 +24,11 @@ DEFAULT_EXECUTE_BEFORE_SECONDS = 120
 MIN_EXECUTE_BEFORE_SECONDS = 1
 #: The facilitator's CANTON_X402_TF_MAX_EXECUTE_BEFORE_S default.
 MAX_EXECUTE_BEFORE_SECONDS = 600
+#: The longest deadline a payment can carry: the payer sets it, and the facilitator refuses one
+#: more than this ahead (its CANTON_X402_TF_MAX_EXECUTE_BEFORE_S is at most 3600).
+MAX_PAYMENT_DEADLINE_SECONDS = 3600
 MAX_MEMO_BYTES = 256
-#: One /settle can take about 57 s: 45 s execute + 20 x 600 ms poll.
+#: FTP's facilitator answers a /settle within its 55 s settle deadline plus a last read.
 DEFAULT_SETTLE_TIMEOUT = 65.0
 DEFAULT_SETTLE_CALLS = 4
 DEFAULT_VERIFY_TIMEOUT = 30.0
@@ -42,9 +45,10 @@ DEFAULT_MAX_UNREAD_BODY_BYTES = 16 << 20
 #: How long one store call may take, for sizing the request budget. The store's
 #: own client (for Redis: socket_timeout) is what enforces it.
 STORE_CALL_BUDGET = 10.0
-#: Store calls one paid request can make after /verify: read and write around
-#: /settle, read, write and claim for the delivery, the delivered mark and the lock release.
-POST_VERIFY_STORE_CALLS = 7
+#: Store calls one paid request can make after /verify: up to RUN_BUDGET for its run and as many
+#: to keep the runs with the record, read and write around /settle, read, write and claim for the
+#: delivery, the delivered mark and the lock release.
+POST_VERIFY_STORE_CALLS = 7 + 2 * RUN_BUDGET
 
 
 def store_call_budget(store: object) -> float:
@@ -372,7 +376,7 @@ def request_budget(config: Config) -> float:
     The larger of ``timeout`` and the longest route lifetime, every /settle call,
     the pauses between them, and the store calls after /verify. Use it as the
     minimum for your proxy's read timeout, the worker timeout and the shutdown
-    grace. 465 s with the defaults.
+    grace. 525 s with the defaults.
     """
     lifetime = float(
         max(

@@ -9,7 +9,7 @@ from ftptech_x402_canton import MemoryStore, Record
 
 METHODS = (
     "lock", "lock_holder", "unlock", "record", "put_record", "delete_record", "claim", "claimant",
-    "unclaim", "mark_delivered",
+    "unclaim", "mark_delivered", "run", "keep",
 )  # fmt: skip
 
 
@@ -17,7 +17,8 @@ class SpyStore:
     """Wraps a store; records every call; scripted failures per method.
 
     Script entries, consumed one per call: ``"raise"`` (fail before applying),
-    ``"apply_raise"`` (apply, then fail: a lost reply) or ``"ok"``.
+    ``"apply_raise"`` (apply, then fail: a lost reply) or ``"ok"``. On a run key a claim is
+    scripted and recorded as ``"run"``, and a delivered mark (which keeps the run) as ``"keep"``.
     """
 
     non_blocking = True
@@ -43,14 +44,14 @@ class SpyStore:
     def args(self, method: str) -> list[tuple[Any, ...]]:
         return [a for name, a in self.calls if name == method]
 
-    def _run(self, method: str, *args: Any) -> Any:
+    def _run(self, method: str, *args: Any, target: str = "") -> Any:
         self.calls.append((method, args))
         if method in self.down:
             raise ConnectionError(f"store down: {method}")
         mode = self.script[method].popleft() if self.script[method] else "ok"
         if mode == "raise":
             raise ConnectionError(f"store error: {method}")
-        result = getattr(self.inner, method)(*args)
+        result = getattr(self.inner, target or method)(*args)
         if mode == "apply_raise":
             raise ConnectionError(f"store lost reply: {method}")
         return result
@@ -76,7 +77,8 @@ class SpyStore:
         self._run("delete_record", hash)
 
     def claim(self, update_id: str, token: str, ttl: float) -> bool:
-        return bool(self._run("claim", update_id, token, ttl))
+        method = "run" if update_id.startswith("run:") else "claim"
+        return bool(self._run(method, update_id, token, ttl, target="claim"))
 
     def claimant(self, update_id: str) -> str | None:
         holder: str | None = self._run("claimant", update_id)
@@ -86,7 +88,8 @@ class SpyStore:
         self._run("unclaim", update_id, token)
 
     def mark_delivered(self, update_id: str, token: str, ttl: float) -> None:
-        self._run("mark_delivered", update_id, token, ttl)
+        method = "keep" if update_id.startswith("run:") else "mark_delivered"
+        self._run(method, update_id, token, ttl, target="mark_delivered")
 
 
 class FakeRedis:

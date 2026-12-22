@@ -2,7 +2,7 @@
 
 A paid request holds its worker for verify + handler + settle, up to
 ``request_budget(config)`` seconds: set the worker timeout to at least that
-(gunicorn ``--timeout 470`` for the defaults) and raise the header size limit
+(gunicorn ``--timeout 530`` for the defaults) and raise the header size limit
 (``--limit-request-field_size 32768``): a PAYMENT-SIGNATURE is about 11 KiB.
 
 Payer disconnects. WSGI has no standard disconnect signal, so the gate uses what

@@ -1,6 +1,6 @@
 """A paid Flask route.
 
-Run: ``gunicorn --timeout 470 --graceful-timeout 470 --limit-request-field_size 32768 examples.flask_app:app``.
+Run: ``gunicorn --timeout 530 --graceful-timeout 530 --limit-request-field_size 32768 examples.flask_app:app``.
 Without ``--preload``: the server is built in each worker.
 """
 

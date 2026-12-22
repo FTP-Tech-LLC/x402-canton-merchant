@@ -100,7 +100,7 @@ The plugin must see a payer who leaves during settle, or that payer is charged a
 | Flask under uvicorn or hypercorn (WSGI mode or an adapter), TLS ended in the WSGI server, Mangum | no | serve Flask with gunicorn, uWSGI or waitress; end TLS in a proxy; Mangum is unsupported |
 
 - Allow a 32 KiB `PAYMENT-SIGNATURE` header in every proxy and server (it is about 11 KiB).
-- Set worker, proxy and shutdown timeouts to at least `request_budget(config)`, 465 s with the defaults.
+- Set worker, proxy and shutdown timeouts to at least `request_budget(config)`, 525 s with the defaults.
 - Stop the server gracefully: `server.lifespan` or `close()` waits for paid requests in flight.
 - The facilitator limits calls per payer: limit per payer in your handler too.
 
@@ -112,6 +112,7 @@ The plugin must see a payer who leaves during settle, or that payer is charged a
 - The same payment again after delivery: 402.
 - The same payment while the first is in flight: 503.
 - 503 with "do NOT pay again": retry the same signature. The retry runs your handler again, so keep paid side effects idempotent.
+- One payment runs your handler at most three times, a 429 not counted. After that the same payment gets 402 `payment_already_redeemed` and your handler does not run.
 - The preapproval lasts 30 days and payments to an expired one fail: run `preapproval` again before then (`--force` renews early).
 - `~/.canton-agent/wallet.json` holds the key of the party you are paid to. Back it up with `npx @ftptech/canton-agent-wallet export`.
 - Keep paid bodies small: they are buffered, and delivery is confirmed only up to the server's buffers.

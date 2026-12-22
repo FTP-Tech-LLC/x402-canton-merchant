@@ -123,11 +123,12 @@ def test_memory_store_default_bound_matches_the_documentation() -> None:
     assert DEFAULT_MAX_ENTRIES == 200_000
 
 
-def test_memory_store_admits_a_payment_only_with_room_for_its_record_and_claim() -> None:
-    store = memory(max_entries=6)
-    # Two admitted payments take lock + record + claim each: exactly 6 entries.
+def test_memory_store_admits_a_payment_only_with_room_for_its_run_record_and_claim() -> None:
+    store = memory(max_entries=8)
+    # Two admitted payments take lock + run + record + claim each: exactly 8 entries.
     for n in range(2):
         assert store.lock(f"h{n}", "tok", 60) is True
+        assert store.claim(f"run:h{n}:1", "tok", 60) is True
         store.put_record(f"h{n}", Record(STATE_SETTLED, "d", f"u{n}"), RECORD_TTL_SECONDS)
         assert store.claim(f"u{n}", "tok", RECORD_TTL_SECONDS) is True
     with pytest.raises(StoreFullError):
@@ -138,10 +139,11 @@ def test_memory_store_admits_a_payment_only_with_room_for_its_record_and_claim()
 
 
 def test_memory_store_never_refuses_the_record_or_claim_of_an_admitted_payment() -> None:
-    store = memory(max_entries=3)
-    assert store.lock("h", "tok", 60) is True  # room for lock, record and claim
+    store = memory(max_entries=4)
+    assert store.lock("h", "tok", 60) is True  # room for lock, run, record and claim
     for n in range(10):  # other payments crowd the store while this one works
         store.claim(f"other{n}", "t", RECORD_TTL_SECONDS)
+    assert store.claim("run:h:1", "tok", 60) is True  # never refused
     store.put_record("h", Record(STATE_SETTLED, "d", "u"), RECORD_TTL_SECONDS)  # never refused
     assert store.claim("u", "tok", RECORD_TTL_SECONDS) is True  # never refused
     assert store.lock_holder("h") == "tok"
@@ -165,10 +167,11 @@ def test_memory_store_purge_on_a_full_store_is_rate_limited() -> None:
 
 
 def test_memory_store_replacing_a_record_needs_no_room() -> None:
-    store = memory(max_entries=3)
+    store = memory(max_entries=4)
     store.put_record("h", Record(STATE_ATTEMPT, "d"), 60)
     store.claim("a", "t", 60)
     store.claim("b", "t", 60)
+    store.claim("c", "t", 60)
     store.put_record("h", Record(STATE_SETTLED, "d", "u"), 60)  # attempt to settled on a full store
     assert store.record("h") == Record(STATE_SETTLED, "d", "u")
 
@@ -365,6 +368,21 @@ def test_mark_delivered_replaces_the_claim_value_and_keeps_the_ttl_rule(store: S
     store.mark_delivered("u", "tok", 60)
     assert store.claimant("u") == "delivered:tok"
     assert store.claim("u", "other", 60) is False
+
+
+def test_mark_delivered_overwrites_whatever_the_key_holds_with_the_given_ttl() -> None:
+    """The gate keeps a payment's runs, taken by earlier requests, with its record through it."""
+    clock = Clock()
+    mem = memory(clock)
+    assert mem.claim("run:h:1", "earlier", 60) is True
+    mem.mark_delivered("run:h:1", "later", 600)
+    clock.now += 61
+    assert mem.claimant("run:h:1") == "delivered:later"
+    fake = FakeRedis()
+    red = RedisStore(fake, "t:")
+    assert red.claim("run:h:1", "earlier", 60) is True
+    red.mark_delivered("run:h:1", "later", 600)
+    assert red.claimant("run:h:1") == "delivered:later" and fake.ttls["t:claimed:run:h:1"] == 600
 
 
 def test_a_failed_mark_leaves_the_claim_unmarked_and_logged(
@@ -665,13 +683,14 @@ def test_save_settled_keeps_a_settled_record_of_the_same_update_id_and_replaces_
 
 
 def test_a_full_memory_store_admits_the_retry_of_a_recorded_payment() -> None:
-    store = memory(max_entries=3)
+    store = memory(max_entries=4)
     assert store.lock("h", "t", 60) is True
     store.put_record("h", Record(STATE_SETTLED, "d", "u"), RECORD_TTL_SECONDS)
     store.claim("u", "t", RECORD_TTL_SECONDS)
     store.unlock("h", "t")
     assert len(store) == 2  # type: ignore[arg-type]
-    store.claim("x", "t", RECORD_TTL_SECONDS)  # the store is now full of live entries
+    store.claim("x", "t", RECORD_TTL_SECONDS)
+    store.claim("y", "t", RECORD_TTL_SECONDS)  # the store is now full of live entries
     with pytest.raises(StoreFullError):
         store.lock("fresh", "t2", 60)  # a new payment is refused ...
     assert store.lock("h", "t3", 60) is True  # ... the retry of a recorded one is not

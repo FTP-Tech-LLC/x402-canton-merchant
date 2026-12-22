@@ -13,11 +13,20 @@ from typing import Any
 
 import httpx
 
-from ftptech_x402_canton import MemoryStore, RedisStore, request_budget
+from ftptech_x402_canton import MemoryStore, RedisStore, Route, cc, request_budget
 from ftptech_x402_canton.store import RECORD_TTL_SECONDS, STATE_ATTEMPT, STATE_SETTLED
 from tests.mock_facilitator import Answer, MockFacilitator, bare, pending
 from tests.stores import FakeRedis, SpyStore
-from tests.support import Harness, Out, Seen, payment_header, tx_hash, wait_until
+from tests.support import (
+    PAID_ROUTE,
+    PAY_TO,
+    Harness,
+    Out,
+    Seen,
+    payment_header,
+    tx_hash,
+    wait_until,
+)
 
 MSG_UNKNOWN = "payment outcome unknown: do NOT pay again; retry the same payment"
 
@@ -139,9 +148,14 @@ def test_settled_and_delivered_records_are_written_with_the_documented_ttls(
     holder = spy.inner.claimant(update_id)
     # The claim is owned by the request's token and, once the response was written, marked delivered.
     assert holder == "delivered:" + spy.args("lock")[0][1]
-    names = ("put_record", "claim", "mark_delivered")
-    ttls = {name: args[-1] for name, args in spy.calls if name in names}
-    assert ttls == dict.fromkeys(names, RECORD_TTL_SECONDS)
+    ttls = {
+        name: [args[-1] for called, args in spy.calls if called == name]
+        for name in ("put_record", "claim", "mark_delivered")
+    }
+    attempt, settled = ttls["put_record"]
+    assert attempt == RECORD_TTL_SECONDS
+    assert RECORD_TTL_SECONDS - 5 < settled <= RECORD_TTL_SECONDS  # it keeps the attempt's expiry
+    assert set(ttls["claim"]) == set(ttls["mark_delivered"]) == {RECORD_TTL_SECONDS}
     assert RECORD_TTL_SECONDS == 26 * 3600
 
 
@@ -158,7 +172,7 @@ def test_lock_ttl_follows_the_matched_route(make: Callable[..., Harness]) -> Non
     }
     harness = make(store=spy, routes=routes, timeout=10.0)
     harness.pay(1)
-    tail = 4 * 5.0 + 3 * 0.02 + 7 * 10.0  # settle calls + pauses + store calls (FAST config)
+    tail = 4 * 5.0 + 3 * 0.02 + 13 * 10.0  # settle calls + pauses + store calls (FAST config)
     assert abs(spy.args("lock")[0][2] - (30.0 + tail)) < 1e-6
     assert (
         request_budget(harness.config) == 300.0 + tail
@@ -170,8 +184,8 @@ def test_request_budget_is_the_documented_formula() -> None:
     from tests.support import PAY_TO
 
     config = Config(routes={"GET /x": Route(pay_to=PAY_TO, price=cc("1"))})
-    # lifetime 120 + 4 settle calls of 65 s + 3 pauses of 5 s + 7 store calls of 10 s
-    assert request_budget(config) == 120 + 4 * 65 + 3 * 5 + 7 * 10
+    # lifetime 120 + 4 settle calls of 65 s + 3 pauses of 5 s + 13 store calls of 10 s
+    assert request_budget(config) == 120 + 4 * 65 + 3 * 5 + 13 * 10
 
 
 def test_settled_but_undelivered_is_served_after_the_deadline_without_verify(
@@ -379,11 +393,75 @@ def test_store_down_before_verify_is_503_and_nothing_is_settled(
     assert harness.pay(1).status_code == 200
 
 
+def test_a_run_lives_the_longest_payment_deadline_until_the_payment_is_recorded(
+    make: Callable[..., Harness], facilitator: MockFacilitator
+) -> None:
+    spy = SpyStore()
+    harness = make(store=spy)
+    harness.handler = lambda seen: Out(404, b'{"error":"no such record"}')
+    assert harness.pay(1).status_code == 404  # verified, never charged
+    harness.handler = lambda seen: Out()
+    assert harness.pay(2).status_code == 200
+    short = 3600 + request_budget(harness.config)  # the longest deadline plus the request budget
+    assert [ttl for _, _, ttl in spy.args("run")] == [short, short]
+    kept = [(key, ttl) for key, _, ttl in spy.args("keep")]
+    assert kept == [(f"run:{canonical(2)}:1", RECORD_TTL_SECONDS)]  # kept with payment 2's record
+
+
+def test_runs_of_payments_never_charged_free_the_memory_store_when_they_lapse(
+    make: Callable[..., Harness], facilitator: MockFacilitator
+) -> None:
+    class Clock:
+        now = 1000.0
+
+        def __call__(self) -> float:
+            return self.now
+
+    clock = Clock()
+    harness = make(store=MemoryStore(max_entries=30, clock=clock))
+    harness.handler = lambda seen: Out(404, b'{"error":"no such record"}')
+    statuses = [harness.pay(n).status_code for n in range(1, 31)]
+    assert statuses.count(404) == 27 and statuses[27:] == [
+        503,
+        503,
+        503,
+    ]  # lock + run + record + claim
+    assert facilitator.count("/settle") == 0
+    clock.now += 3600 + request_budget(harness.config) + 1  # the runs lapsed
+    harness.handler = lambda seen: Out()
+    assert harness.pay(999).status_code == 200
+
+
+def test_a_short_route_keeps_the_runs_while_a_longer_payment_deadline_still_verifies(
+    make: Callable[..., Harness], facilitator: MockFacilitator
+) -> None:
+    """The payer sets the deadline, and a facilitator accepts one up to an hour ahead whatever
+    the route asks: the runs must outlive it."""
+
+    class Clock:
+        now = 1000.0
+
+        def __call__(self) -> float:
+            return self.now
+
+    clock = Clock()
+    routes = {PAID_ROUTE: Route(pay_to=PAY_TO, price=cc("0.01"), execute_before_seconds=60)}
+    harness = make(store=MemoryStore(clock=clock), routes=routes)
+    harness.handler = lambda seen: Out(502, b'{"error":"upstream"}')
+    statuses = [harness.pay(1).status_code for _ in range(4)]
+    clock.now += 3599  # a payment signed with an hour's deadline still verifies
+    statuses += [harness.pay(1).status_code for _ in range(4)]
+    assert statuses == [502, 502, 502, 402, 402, 402, 402, 402]
+    assert harness.runs == 3
+
+
 def test_a_full_memory_store_refuses_before_anything_is_settled(
     make: Callable[..., Harness], facilitator: MockFacilitator
 ) -> None:
-    harness = make(store=MemoryStore(max_entries=3))
-    assert harness.pay(1).status_code == 200  # lock + record + claim fit; the lock is then released
+    harness = make(store=MemoryStore(max_entries=4))
+    assert (
+        harness.pay(1).status_code == 200
+    )  # lock + run + record + claim fit; the lock is then released
     response = harness.pay(2)
     assert response.status_code == 503
     assert response.json() == {

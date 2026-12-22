@@ -55,7 +55,9 @@ export const GET = withCantonPayment(
 ## Money safety
 
 - One payment, one response: a replay gets 402 `payment_already_redeemed`. On serverless or several instances, pass one shared `redeemed` store; otherwise the same payment is served once per instance.
-- Settlement runs before your handler. If it throws or answers 5xx, the payer can retry the same payment.
+- Settlement runs before your handler. If it throws or answers 5xx, the payment is given back and the payer can retry it. One payment runs your handler at most three times. The count lives in the `redeemed` store, as two markers per payment.
+- A 429 from your handler goes out as 503 `do NOT pay again; retry the same payment` with `Retry-After`, in place of your answer, and does not count: the payment has already settled. This needs a `redeemed` store with `release`, as the default one has; without it the 429 goes out as it is, with a successful PAYMENT-RESPONSE.
+- After the third run the same payment gets 402 `payment_already_redeemed` with the updateId and no offer. A 5xx your handler returns on the third run is answered with that 402.
 - A 502 means the facilitator could not confirm the payment, for example `settlement_pending`. The payer retries the same payment and never pays again.
 - The payment header is 8 to 10 KiB. Every proxy in front must accept 16 KiB: nginx `large_client_header_buffers 4 16k;`, Node `--max-http-header-size=32768`.
 - The preapproval lasts 30 days, and payments to an expired one fail. Run `preapproval` again before then; `--force` renews early.

@@ -63,6 +63,9 @@ func (s *ftpScheme) ValidateFacilitatorSupport(_ x402.Network, kind types.Suppor
 func (s *ftpScheme) BeforeVerifyHook() x402.BeforeVerifyHook {
 	return func(ctx x402.VerifyContext) (*x402.BeforeHookResult, error) {
 		state := stateFrom(ctx.Ctx)
+		if state != nil {
+			state.setPaymentBytes(ctx.PayloadBytes, ctx.RequirementsBytes)
+		}
 		if state == nil || state.prior == nil || !digestMatches(state.prior.Digest, ctx.PayloadBytes, ctx.RequirementsBytes) {
 			return nil, nil
 		}
@@ -161,6 +164,8 @@ func (s *ftpScheme) BeforeSettleHook() x402.BeforeSettleHook {
 			// to the Store when it answers. The payer must not be refused for our Store.
 			s.logger.ErrorContext(ctx.Ctx, "attempt not confirmed in the store: kept in process",
 				slog.String("canonicalHash", state.identity.canonicalHash), slog.String("error", err.Error()))
+		} else {
+			s.keepRuns(ctx.Ctx, state)
 		}
 		return nil, nil
 	}
@@ -261,7 +266,19 @@ func (s *ftpScheme) saveSettled(ctx context.Context, state *requestState, record
 	if !state.hasIdentity {
 		return nil
 	}
-	return s.ledger.saveSettled(ctx, state.identity.canonicalHash, record)
+	if err := s.ledger.saveSettled(ctx, state.identity.canonicalHash, record); err != nil {
+		return err
+	}
+	s.keepRuns(ctx, state)
+	return nil
+}
+
+// keepRuns keeps the runs taken before the payment had a record, which live
+// only its lifetime, as long as the record.
+func (s *ftpScheme) keepRuns(ctx context.Context, state *requestState) {
+	if run := state.takeShortRun(); run > 0 {
+		s.ledger.keepRuns(ctx, state.identity.canonicalHash, run, state.token)
+	}
 }
 
 // attemptTrustWindow is how long a definite refusal from /settle proves that an
@@ -273,15 +290,15 @@ const attemptTrustWindow = 23 * time.Hour
 // clearAttempt removes this request's own attempt record after a definite
 // refusal: nothing moved, so a retry goes through /verify again. An attempt
 // older than the facilitator's own record is kept, and the payer is told the
-// outcome is unknown.
-func (s *ftpScheme) clearAttempt(ctx context.Context, state *requestState, payload, requirements []byte) {
+// outcome is unknown. It reports whether the refusal was this attempt's.
+func (s *ftpScheme) clearAttempt(ctx context.Context, state *requestState, payload, requirements []byte) bool {
 	if !state.hasIdentity {
-		return
+		return false
 	}
 	hash := state.identity.canonicalHash
 	record, found, err := s.ledger.lookup(ctx, hash)
 	if err != nil || !found || record.State != StateAttempt || !digestMatches(record.Digest, payload, requirements) {
-		return
+		return false
 	}
 	if record.At > 0 && timeNow().Sub(time.Unix(record.At, 0)) > attemptTrustWindow {
 		state.mu.Lock()
@@ -289,9 +306,10 @@ func (s *ftpScheme) clearAttempt(ctx context.Context, state *requestState, paylo
 		state.mu.Unlock()
 		s.logger.WarnContext(ctx, "refusal for an attempt older than the facilitator's record: outcome stays unknown",
 			slog.String("canonicalHash", hash))
-		return
+		return false
 	}
 	s.ledger.clear(ctx, hash)
+	return true
 }
 
 // withhold keeps the body back after money moved. The gate answers 503 with the

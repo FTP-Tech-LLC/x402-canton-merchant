@@ -1,5 +1,28 @@
 # @ftptech/x402-canton-next
 
+## 0.2.10
+
+### Patch Changes
+
+- 9175a84: One payment runs the paid handler at most three times: the first request and two re-sends of the same payment, as many as the FTP client sends after a 5xx. Each give-back of the payment spends one of two extra runs, kept in the `redeemed` store as markers (`<updateId>:r1`, `<updateId>:r2`), so instances that share the store share the count. Express gives the payment back on a 5xx, a throw, a connection that drops before the answer and a 4xx from middleware after the gate. Next gives it back on a 5xx or a throw. Before, every 5xx and throw gave the payment back, so re-sending one payment with a request that makes the handler fail ran the handler again until the payment's deadline.
+
+  A spent payment is answered 402 `payment_already_redeemed` with the updateId in PAYMENT-RESPONSE and no PAYMENT-REQUIRED offer, so no client pays again from it. In Next a 5xx the handler returns on the third run gets that answer at once.
+
+  With a `redeemed` store that has `release`, as the default one has, a 429 from the handler after settlement now goes out as 503 "retry the same payment" with `Retry-After`, and gives the payment back without spending a run. Before, the 429 reached the client with a successful PAYMENT-RESPONSE, and a client that answered it with a new payment paid twice. Without `release` a 429 still goes out as it is.
+- Updated dependencies [de48203]
+- Updated dependencies [dd98aaa]
+- Updated dependencies [dd98aaa]
+- Updated dependencies [de48203]
+  - @ftptech/x402-canton-core@1.10.1
+
+## 0.2.9
+
+### Patch Changes
+
+- Package links point at the public FTP-Tech-LLC repositories, and the LICENSE file is the canonical Apache-2.0 text.
+- Updated dependencies
+  - @ftptech/x402-canton-core@1.10.0
+
 ## 0.2.8
 
 ### Patch Changes

@@ -27,9 +27,15 @@ from x402.http.types import (
 from x402.http.x402_http_server import x402HTTPResourceServerSync
 
 from . import forksafe
-from .config import POST_VERIFY_STORE_CALLS, Resolved, loose_key, store_call_budget
+from .config import (
+    MAX_PAYMENT_DEADLINE_SECONDS,
+    POST_VERIFY_STORE_CALLS,
+    Resolved,
+    loose_key,
+    store_call_budget,
+)
 from .errors import StoreFullError
-from .facilitator import MissingStateError
+from .facilitator import CantonFacilitator, MissingStateError
 from .identity import HeaderOutcome, new_token, parse_payment_header
 from .ledger import ClaimState, Ledger
 from .logs import event
@@ -42,6 +48,7 @@ from .responses import (
     MSG_INVALID_STATUS,
     MSG_NO_HASH,
     MSG_NOT_VERIFIED,
+    MSG_PAYER_LEFT,
     MSG_PAYMENT_IN_PROGRESS,
     MSG_REDIRECT_NOT_CHARGED,
     MSG_SETTLEMENT_FAILED,
@@ -54,13 +61,16 @@ from .responses import (
     already_redeemed,
     gate_error,
     outcome_unknown,
+    payment_response_header,
+    runs_spent,
     with_private_cache_control,
 )
 from .state import CURRENT_STATE, RequestState, StateRegistry
-from .store import STATE_SETTLED
+from .store import RECORD_TTL_SECONDS, RUN_BUDGET, STATE_ATTEMPT, STATE_SETTLED
 
 STATUS_NO_CONTENT, STATUS_NOT_MODIFIED = 204, 304
 MAX_HTTP_STATUS = 999
+STATUS_TOO_MANY_REQUESTS = 429
 
 
 class RouteDecision(Enum):
@@ -95,6 +105,8 @@ class Gate:
         self._lifetimes = lifetimes  # loose route key -> executeBeforeSeconds
         self._log = resolved.logger
         self.http_server: x402HTTPResourceServerSync | None = None
+        #: Asks /settle for an unknown outcome before the handler runs.
+        self.facilitator: CantonFacilitator | None = None
         #: Set when the server begins to close: a request with a payment is then refused, so
         #: nothing starts a paid flow that no reconciler will heal.
         self.closing = False
@@ -131,15 +143,19 @@ class Gate:
             return RouteDecision.PAID
         return RouteDecision.REFUSE if looks_paid else RouteDecision.FREE
 
+    def lifetime_for(self, ctx: HTTPRequestContext, alt_paths: tuple[str, ...] = ()) -> float:
+        """The payment lifetime of the route the request matched (the largest when none does)."""
+        matched = self._loose_match(ctx, alt_paths)
+        return float(
+            self._lifetimes[matched] if matched is not None else max(self._lifetimes.values())
+        )
+
     def budget_for(self, ctx: HTTPRequestContext, alt_paths: tuple[str, ...] = ()) -> float:
         """The longest a paid request to this route may take: the larger of ``timeout``
         and the payment's own lifetime, then every settle call, the pauses between
         them, and the store calls after /verify. The in-flight lock uses it."""
         config = self._resolved.config
-        matched = self._loose_match(ctx, alt_paths)
-        lifetime = float(
-            self._lifetimes[matched] if matched is not None else max(self._lifetimes.values())
-        )
+        lifetime = self.lifetime_for(ctx, alt_paths)
         return (
             max(self._resolved.timeout, lifetime)
             + config.settle_calls * config.settle_timeout
@@ -175,7 +191,14 @@ class Gate:
             return PaidRequest(self, ctx, None)  # the SDK answers a header it cannot read
         if self.on_paid_request is not None:
             self.on_paid_request()
-        state = RequestState(identity, new_token(), self.budget_for(ctx, alt_paths), payer_gone)
+        budget = self.budget_for(ctx, alt_paths)
+        state = RequestState(
+            identity,
+            new_token(),
+            budget,
+            payer_gone,
+            run_ttl=max(self.lifetime_for(ctx, alt_paths), MAX_PAYMENT_DEADLINE_SECONDS) + budget,
+        )
         answered = self._guard(state)
         if answered is not None:
             return answered
@@ -269,6 +292,42 @@ class Gate:
             canonicalHash=digest_hash,
             error=str(error),
         )  # METRICS: count store failures here
+
+    def take_run(self, state: RequestState) -> GateResponse | None:
+        """Count a run of the paid handler for the payment, in the store, before it starts.
+        Once ``RUN_BUDGET`` runs are taken the payment gets the final 402 and the handler does
+        not run. A store failure is a 503: nothing runs uncounted. A run of a payment with no
+        record lives as long as the payment can still verify, plus the budget; it is kept as long
+        as the record once one is written."""
+        digest_hash = state.identity.canonical_hash
+        recorded = state.prior is not None
+        try:
+            run = self._ledger.take_run(
+                digest_hash, state.token, RECORD_TTL_SECONDS if recorded else state.run_ttl
+            )
+        except Exception as error:
+            self._log_store_error("run", digest_hash, error)
+            return self._store_unavailable(state, error)
+        if run == 0:
+            update_id = state.prior.update_id if state.prior is not None else ""
+            event(
+                self._log,
+                logging.WARNING,
+                "payment refused: its handler runs are spent",
+                canonicalHash=digest_hash,
+                updateId=update_id,
+            )
+            return runs_spent(update_id, charged=recorded)
+        with state.mutex:
+            state.run, state.run_short = run, not recorded
+        return None
+
+    def give_back_run(self, state: RequestState) -> None:
+        """A 429 from the merchant's limiter does not spend a run."""
+        with state.mutex:
+            run, state.run = state.run, 0
+        if run:
+            self._ledger.give_back_run(state.identity.canonical_hash, run, state.token)
 
     def release(self, state: RequestState) -> None:
         # Unlock first, then leave the registry: close() waits for the registry, so a release in
@@ -372,8 +431,46 @@ class PaidRequest:
                 resultType=result.type,
             )
             return gate_error(502, MSG_NOT_VERIFIED)
+        answer = self._before_run(result)
+        if answer is not None:
+            return answer
         self._result = result
         return None
+
+    def _before_run(self, result: HTTPProcessResult) -> GateResponse | None:
+        """The steps between /verify and the handler: an unknown outcome is asked first, a payer
+        who already left runs nothing, and the run is counted."""
+        state = self.state
+        assert state is not None
+        if state.prior is not None and state.prior.state == STATE_ATTEMPT:
+            answer = self._learn(result)
+            if answer is not None:
+                return answer
+        if state.payer_gone():
+            if state.prior is not None:
+                return outcome_unknown(state.prior.update_id or state.identity.prepared_tx_hash)
+            return gate_error(503, MSG_PAYER_LEFT)
+        return self._gate.take_run(state)
+
+    def _learn(self, result: HTTPProcessResult) -> GateResponse | None:
+        """Ask /settle for an attempt whose outcome is unknown. None when it settled: the handler
+        may run and the recorded updateId is delivered."""
+        state, facilitator = self.state, self._gate.facilitator
+        assert state is not None and facilitator is not None
+        assert result.payment_payload is not None and result.payment_requirements is not None
+        current = CURRENT_STATE.set(state)
+        try:
+            learned = facilitator.learn_outcome(result.payment_payload, result.payment_requirements)
+        finally:
+            CURRENT_STATE.reset(current)
+        if learned.success:
+            return None
+        s = state.snapshot()
+        if s.withheld:
+            return outcome_unknown(s.withheld_tx)
+        if s.refused:
+            return gate_error(402, MSG_SETTLEMENT_FAILED, [payment_response_header(learned)])
+        return outcome_unknown(s.identity.prepared_tx_hash or s.last_tx)
 
     def _payment_error(self, response: HTTPResponseInstructions | None) -> GateResponse:
         state = self.state.snapshot() if self.state is not None else None
@@ -404,6 +501,8 @@ class PaidRequest:
         assert state is not None and result is not None and result.payment_payload is not None
         log = self._gate.log_context()
         status = handler.status
+        if status == STATUS_TOO_MANY_REQUESTS:
+            self._gate.give_back_run(state)
         prepared = state.identity.prepared_tx_hash
         refusal = (
             status < 200
@@ -422,7 +521,7 @@ class PaidRequest:
                 handlerStatus=status,
                 canonicalHash=state.identity.canonical_hash,
             )
-            return outcome_unknown(state.prior.update_id or prepared)
+            return self._unless_last_run(outcome_unknown(state.prior.update_id or prepared))
         if status < 200 or status > MAX_HTTP_STATUS:
             event(
                 log,
@@ -439,7 +538,18 @@ class PaidRequest:
                 log, logging.WARNING, "paid route answered a redirect: not settled", status=status
             )
             return gate_error(502, MSG_REDIRECT_NOT_CHARGED)
-        return self._settle(handler, result)
+        return self._unless_last_run(self._settle(handler, result))
+
+    def _unless_last_run(self, response: GateResponse) -> GateResponse:
+        """A 503 that tells the payer to retry is untrue on the payment's last run: no run is left
+        for the retry, so the final answer goes out instead."""
+        state = self.state
+        assert state is not None
+        if response.status != 503 or state.run < RUN_BUDGET:
+            return response
+        s = state.snapshot()
+        update_id = s.withheld_tx or (s.prior.update_id if s.prior is not None else "")
+        return runs_spent(update_id, charged=not (s.not_charged and s.prior is None))
 
     def _settle(self, handler: HandlerResponse, result: HTTPProcessResult) -> GateResponse:
         state = self.state

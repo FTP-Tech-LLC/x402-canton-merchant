@@ -73,7 +73,7 @@ func receiptSuccess(t *testing.T, header http.Header) bool {
 func TestFullMemoryStoreRefusesBeforeSettleInsteadOfChargingAndWithholding(t *testing.T) {
 	f := startMock(t)
 	var hits atomic.Int32
-	// Bound 4 with 2 live entries: no room for a payment's lock, record and claim.
+	// Bound 4 with 2 live entries: no room for a payment's lock, run, record and claim.
 	store := NewMemoryStore(WithMaxEntries(4))
 	for i := 0; i < 2; i++ {
 		_, _ = store.Claim(context.Background(), fmt.Sprintf("old%d", i), "t", recordTTL)
@@ -90,13 +90,13 @@ func TestFullMemoryStoreRefusesBeforeSettleInsteadOfChargingAndWithholding(t *te
 func TestMemoryStoreWithRoomForOnePaymentDeliversIt(t *testing.T) {
 	f := startMock(t)
 	var hits atomic.Int32
-	store := NewMemoryStore(WithMaxEntries(5))
+	store := NewMemoryStore(WithMaxEntries(6))
 	for i := 0; i < 2; i++ {
 		_, _ = store.Claim(context.Background(), fmt.Sprintf("old%d", i), "t", recordTTL)
 	}
 	h := newGate(t, f, okHandler(&hits), func(c *Config) { c.Store = store })
 	sig := signatureFor(t, h, testPreparedTx)
-	assert.Equal(t, 200, do(h, "GET", "/paid", sig).Code, "room for lock, record and claim: charged and served")
+	assert.Equal(t, 200, do(h, "GET", "/paid", sig).Code, "room for lock, run, record and claim: charged and served")
 	assert.Equal(t, 402, do(h, "GET", "/paid", sig).Code)
 	assert.Equal(t, int32(1), f.settleCalls.Load())
 }
@@ -727,7 +727,9 @@ func TestClaimsAndRecordsGetTheFullTTLThroughTheGate(t *testing.T) {
 	redis.mu.Lock()
 	defer redis.mu.Unlock()
 	assert.Equal(t, recordTTL, redis.ttls["x:claimed:"+testUpdateID])
-	assert.Equal(t, recordTTL, redis.ttls["x:record:"+testPreparedTx])
+	assert.Equal(t, recordTTL, redis.ttls["x:claimed:"+runKey(testPreparedTx, 1)], "the run is kept with the record")
+	assert.InDelta(t, recordTTL.Seconds(), redis.ttls["x:record:"+testPreparedTx].Seconds(), 2,
+		"the settled record keeps the attempt's expiry")
 }
 
 func TestStoreCallsSurviveTheSDKDeadline(t *testing.T) {

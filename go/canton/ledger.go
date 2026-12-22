@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -287,6 +288,55 @@ func (l *ledger) unclaim(ctx context.Context, updateID, token string) {
 	l.giveUpClaim(ctx, updateID, token)
 }
 
+// runBudget is how many runs of the paid handler one payment can buy: the first
+// request and two resends of it.
+const runBudget = 3
+
+// runKey is the claim key of run n of a payment.
+func runKey(hash string, n int) string { return "run:" + hash + ":" + strconv.Itoa(n) }
+
+// takeRun takes the next of the payment's runBudget handler runs, as a claim
+// that lives ttl. It returns the run's number, or 0 when every run is taken.
+func (l *ledger) takeRun(ctx context.Context, hash, token string, ttl time.Duration) (int, error) {
+	storeCtx, cancel := storeContext(ctx)
+	defer cancel()
+	for n := 1; n <= runBudget; n++ {
+		taken, err := l.store.Claim(storeCtx, runKey(hash, n), token, ttl)
+		if err != nil {
+			return 0, err
+		}
+		if taken {
+			return n, nil
+		}
+	}
+	return 0, nil
+}
+
+// keepRuns keeps runs 1 to n for recordTTL, now that the payment has a record.
+// If the Store cannot, they lapse earlier.
+func (l *ledger) keepRuns(ctx context.Context, hash string, n int, token string) {
+	storeCtx, cancel := storeContext(ctx)
+	defer cancel()
+	for run := 1; run <= n; run++ {
+		// Rewrites the claim with the new TTL; a run claim's value is never read.
+		if err := l.store.MarkDelivered(storeCtx, runKey(hash, run), token, recordTTL); err != nil {
+			l.logger.ErrorContext(ctx, "runs could not be kept with the record: they lapse earlier",
+				slog.String("canonicalHash", hash), slog.String("error", err.Error()))
+			return
+		}
+	}
+}
+
+// giveBackRun gives run n back. If the Store cannot, the run stays spent.
+func (l *ledger) giveBackRun(ctx context.Context, hash string, n int, token string) {
+	storeCtx, cancel := storeContext(ctx)
+	defer cancel()
+	if err := l.store.Unclaim(storeCtx, runKey(hash, n), token); err != nil {
+		l.logger.ErrorContext(ctx, "run could not be given back: it stays spent",
+			slog.String("canonicalHash", hash), slog.String("error", err.Error()))
+	}
+}
+
 // claimOwnership says what the claim on an updateId means for a retry.
 type claimOwnership int
 
@@ -372,9 +422,10 @@ func (l *ledger) saveAttempt(ctx context.Context, hash string, record Record) er
 // record of a different updateId. A settled record of the same updateId is kept
 // as it is (its digest may come from another /supported pin: the facilitator
 // confirmed the transaction either way). An attempt is replaced by the settled
-// record. When the Store cannot be read the record is kept in process (and
-// written if the Store takes it), and the error is returned: the caller
-// withholds the delivery, and the retry is served.
+// record, which keeps the attempt's expiry (the payment's runs lapse with it).
+// When the Store cannot be read the record is kept in process (and written if
+// the Store takes it), and the error is returned: the caller withholds the
+// delivery, and the retry is served.
 func (l *ledger) saveSettled(ctx context.Context, hash string, record Record) error {
 	existing, found, err := l.lookup(ctx, hash)
 	if err != nil {
@@ -388,15 +439,23 @@ func (l *ledger) saveSettled(ctx context.Context, hash string, record Record) er
 		}
 		return nil
 	}
-	return l.write(ctx, hash, record)
+	ttl := recordTTL
+	if found && existing.At > 0 {
+		ttl = max(time.Second, time.Unix(existing.At, 0).Add(recordTTL).Sub(timeNow()))
+	}
+	return l.writeFor(ctx, hash, record, ttl)
 }
 
 // write stores the record; when the Store refuses, the record is kept in the
 // fallback so a retry in this process still sees it.
 func (l *ledger) write(ctx context.Context, hash string, record Record) error {
+	return l.writeFor(ctx, hash, record, recordTTL)
+}
+
+func (l *ledger) writeFor(ctx context.Context, hash string, record Record, ttl time.Duration) error {
 	storeCtx, cancel := storeContext(ctx)
 	defer cancel()
-	err := l.store.PutRecord(storeCtx, hash, record, recordTTL)
+	err := l.store.PutRecord(storeCtx, hash, record, ttl)
 	if err != nil {
 		l.toFallback(ctx, hash, record)
 		return err

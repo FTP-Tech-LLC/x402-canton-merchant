@@ -85,7 +85,7 @@ cfg := canton.Config{Routes: routes, Store: goredis.NewStore(rdb, "x402:myapp:")
 ```
 
 - One Redis, a Cluster or a Sentinel failover client, in a dedicated database with `maxmemory-policy noeviction` and AOF `everysec`. Not a `redis.Ring`, and no replica reads. Other clients: `canton.NewRedisStore`.
-- Proxy read timeout, `http.Server.Shutdown` grace and the platform stop timeout (`docker stop -t`, `terminationGracePeriodSeconds`): at least `canton.RequestBudget(cfg)` (505 s by default).
+- Proxy read timeout, `http.Server.Shutdown` grace and the platform stop timeout (`docker stop -t`, `terminationGracePeriodSeconds`): at least `canton.RequestBudget(cfg)` (565 s by default).
 - Proxies must accept a 32 KiB `PAYMENT-SIGNATURE` header.
 - Limit per payer (`canton.PayerFrom`) in the handler and let `canton.IsRetry(ctx)` through. An IP limiter in front of the gate must pass requests that carry `PAYMENT-SIGNATURE`.
 - Mount the gate on the whole server, before routers and anything that rewrites the path. A request it never sees is served free.
@@ -97,8 +97,9 @@ cfg := canton.Config{Routes: routes, Store: goredis.NewStore(rdb, "x402:myapp:")
 - Your handler answers 4xx or 5xx: not charged, the answer passes through. A 3xx becomes 502, not charged.
 - A replay of a delivered payment gets 402 `payment_already_redeemed`.
 - A duplicate sent while the first runs gets 503 `payment in progress`.
-- Every gate 503 says to retry the same payment. Only `do NOT pay again; retry the same payment` means the payment may have moved: the client resends the same signature and is served once.
+- Every gate 503 says to retry the same payment. Only `do NOT pay again; retry the same payment` means the payment may have moved: the client resends the same signature, and a resend that runs your handler is served once.
 - That retry runs your handler again: keep paid side effects idempotent.
+- One payment runs your handler at most three times, a 429 not counted. After that the same payment gets 402 `payment_already_redeemed` and your handler does not run.
 
 ## Docs
 

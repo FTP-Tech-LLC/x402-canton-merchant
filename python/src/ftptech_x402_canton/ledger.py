@@ -25,6 +25,7 @@ from .identity import new_token
 from .logs import event
 from .store import (
     RECORD_TTL_SECONDS,
+    RUN_BUDGET,
     STATE_SETTLED,
     Record,
     Store,
@@ -40,6 +41,11 @@ RECONCILE_LOG_EVERY_SECONDS = 30.0
 AMBIGUOUS_RETRIES = 2
 #: The reconciler's hold on one payment while it writes a record.
 RECONCILE_LOCK_TTL_SECONDS = 30.0
+
+
+def run_key(hash: str, n: int) -> str:
+    """The claim key of run ``n`` of a payment."""
+    return f"run:{hash}:{n}"
 
 
 class RecordConflictError(Exception):
@@ -308,6 +314,45 @@ class Ledger:
             return ClaimState.HELD
         return ClaimState.HELD
 
+    # -- handler runs -------------------------------------------------------
+
+    def take_run(self, hash: str, token: str, ttl: float) -> int:
+        """Take the next of the payment's ``RUN_BUDGET`` handler runs, as a claim that lives
+        ``ttl``. Returns the run's number, or 0 when every run is taken. A store failure raises."""
+        for n in range(1, RUN_BUDGET + 1):
+            if self.store.claim(run_key(hash, n), token, ttl):
+                return n
+        return 0
+
+    def keep_runs(self, hash: str, n: int, token: str) -> None:
+        """Keep runs 1 to ``n`` for ``RECORD_TTL_SECONDS``, now that the payment has a record. If
+        the store cannot, they lapse earlier."""
+        try:
+            for run in range(1, n + 1):
+                # Rewrites the claim with the new TTL; a run claim's value is never read.
+                self.store.mark_delivered(run_key(hash, run), token, RECORD_TTL_SECONDS)
+        except Exception as error:
+            event(
+                self._log,
+                logging.ERROR,
+                "runs could not be kept with the record: they lapse earlier",
+                canonicalHash=hash,
+                error=str(error),
+            )
+
+    def give_back_run(self, hash: str, n: int, token: str) -> None:
+        """Give run ``n`` back. If the store cannot, the run stays spent."""
+        try:
+            self.store.unclaim(run_key(hash, n), token)
+        except Exception as error:
+            event(
+                self._log,
+                logging.ERROR,
+                "run could not be given back: it stays spent",
+                canonicalHash=hash,
+                error=str(error),
+            )
+
     # -- records ----------------------------------------------------------
 
     def lookup(self, hash: str) -> Record | None:
@@ -349,7 +394,8 @@ class Ledger:
         It refuses to overwrite a settled record of a different updateId. A settled
         record of the same updateId is kept as it is (its digest may come from another
         /supported pin: the facilitator confirmed the transaction either way). An
-        attempt, of any bytes, is replaced by the settled record. When the store cannot
+        attempt, of any bytes, is replaced by the settled record, which keeps the
+        attempt's expiry (the payment's runs lapse with it). When the store cannot
         be read the record is kept in process and
         the error is raised: the caller withholds the delivery, and the retry is served.
         """
@@ -362,11 +408,14 @@ class Ledger:
             if existing.update_id != record.update_id:
                 raise RecordConflictError("a different payment is already recorded under this hash")
             return
-        self._write(hash, record)
+        ttl = float(RECORD_TTL_SECONDS)
+        if existing is not None and existing.at:
+            ttl = max(1.0, existing.at + RECORD_TTL_SECONDS - self.wall_clock())
+        self._write(hash, record, ttl)
 
-    def _write(self, hash: str, record: Record) -> None:
+    def _write(self, hash: str, record: Record, ttl: float = RECORD_TTL_SECONDS) -> None:
         try:
-            self.store.put_record(hash, record, RECORD_TTL_SECONDS)
+            self.store.put_record(hash, record, ttl)
         except Exception:
             self._to_fallback(hash, record)
             raise

@@ -2,6 +2,7 @@ package canton
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -29,6 +30,8 @@ import (
 type gate struct {
 	httpServer       *x402http.HTTPServer
 	sdk              func(http.Handler) http.Handler
+	facilitator      *facilitatorClient // asks /settle for an unknown outcome before the handler runs
+	scheme           *ftpScheme
 	ledger           *ledger
 	logger           *slog.Logger
 	routes           looseRouteIndex
@@ -100,7 +103,9 @@ func (g *gate) servePaid(w http.ResponseWriter, r *http.Request, sdkHandler http
 		return
 	}
 	defer g.ledger.exit()
-	state := &requestState{requestCtx: r.Context(), token: newToken(), outer: w, budget: g.budgetFor(r)}
+	budget := g.budgetFor(r)
+	state := &requestState{requestCtx: r.Context(), token: newToken(), outer: w, budget: budget,
+		runTTL: max(g.routes.executeBefore(r), maxPaymentDeadline) + budget}
 	var release func()
 	if header := r.Header.Get(headerPaymentSig); header != "" {
 		identity, outcome := parsePaymentHeader(header)
@@ -248,9 +253,10 @@ func (g *gate) writeStoreUnavailable(w http.ResponseWriter, state *requestState,
 }
 
 // postVerifyStoreCalls is how many Store calls one paid request can make after
-// the lock: the look under the lock, read and write in BeforeSettle, read and
-// write in AfterSettle, the claim, its release, and the lock release.
-const postVerifyStoreCalls = 8
+// the lock: the look under the lock, up to runBudget for its run and as many to
+// keep the runs with the record, read and write in BeforeSettle, read and write
+// in AfterSettle, the claim, its release, and the lock release.
+const postVerifyStoreCalls = 8 + 2*runBudget
 
 // preLockStoreCalls is how many Store calls come before the lock: the first look
 // and the lock itself, plus one read-back. They count for a proxy's read timeout
@@ -361,6 +367,9 @@ func (g *gate) handlerWrapper(next http.Handler) http.Handler {
 			writeGateError(sdkWriter, http.StatusBadGateway, msgNotVerified)
 			return
 		}
+		if !g.beforeRun(r.Context(), sdkWriter, state) {
+			return
+		}
 		handlerWriter := newBufferWriter()
 		next.ServeHTTP(handlerWriter, r)
 		// An unread body hides a disconnect: net/http watches the connection only
@@ -369,6 +378,9 @@ func (g *gate) handlerWrapper(next http.Handler) http.Handler {
 			_, _ = io.CopyN(io.Discard, r.Body, drainBound)
 		}
 		status := handlerWriter.finalStatus()
+		if status == http.StatusTooManyRequests {
+			g.giveBackRun(r.Context(), state) // the merchant's limiter: not a run
+		}
 
 		refusal := status < http.StatusOK || status > maxHTTPStatus || status >= http.StatusBadRequest ||
 			(status >= http.StatusMultipleChoices && !g.settleOnRedirect)
@@ -379,6 +391,10 @@ func (g *gate) handlerWrapper(next http.Handler) http.Handler {
 			// is kept, and the payer is told not to pay again.
 			g.logger.WarnContext(r.Context(), "paid handler refused the retry of a recorded payment: answered 503, not passed through",
 				slog.Int("handlerStatus", status), slog.String("canonicalHash", state.identity.canonicalHash))
+			if state.lastRun() {
+				g.writeRunsSpent(sdkWriter, state.prior.UpdateID, true)
+				return
+			}
 			g.writeOutcomeUnknown(sdkWriter, firstNonEmpty(state.prior.UpdateID, state.identity.preparedTxHash))
 		case status < http.StatusOK || status > maxHTTPStatus:
 			g.logger.ErrorContext(r.Context(), "paid handler wrote an invalid status: not settled", slog.Int("status", status))
@@ -417,6 +433,133 @@ func (g *gate) handlerWrapper(next http.Handler) http.Handler {
 // maxHTTPStatus is the largest status code net/http accepts.
 const maxHTTPStatus = 999
 
+// beforeRun does what comes between /verify and the handler: an unknown outcome
+// is asked first, a payer who already left runs nothing, and the run is counted
+// in the Store. It answers and returns false when the handler must not run.
+func (g *gate) beforeRun(ctx context.Context, w http.ResponseWriter, state *requestState) bool {
+	if !state.hasIdentity {
+		return true
+	}
+	if prior := state.prior; prior != nil && prior.State == StateAttempt && !g.learnOutcome(ctx, w, state) {
+		return false
+	}
+	if state.payerGone() {
+		if state.prior != nil {
+			g.writeOutcomeUnknown(w, firstNonEmpty(state.prior.UpdateID, state.identity.preparedTxHash))
+		} else {
+			writeGateError(w, http.StatusServiceUnavailable, msgPayerLeft)
+		}
+		return false
+	}
+	hash := state.identity.canonicalHash
+	recorded := state.prior != nil
+	ttl := state.runTTL // a payment with no record yet: its runs live as long as it can verify
+	if recorded {
+		ttl = recordTTL
+	}
+	run, err := g.ledger.takeRun(ctx, hash, state.token, ttl)
+	if err != nil {
+		g.logStoreError(ctx, "run", hash, err)
+		g.writeStoreUnavailable(w, state, err)
+		return false
+	}
+	if run == 0 {
+		updateID := ""
+		if recorded {
+			updateID = state.prior.UpdateID
+		}
+		g.logger.WarnContext(ctx, "payment refused: its handler runs are spent",
+			slog.String("canonicalHash", hash), slog.String("updateId", updateID))
+		g.writeRunsSpent(w, updateID, recorded)
+		return false
+	}
+	state.mu.Lock()
+	state.run, state.runShort = run, !recorded
+	state.mu.Unlock()
+	return true
+}
+
+// lastRun reports whether this request took the payment's last run: an answer
+// that tells the payer to retry would be untrue, since no run is left.
+func (s *requestState) lastRun() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.run >= runBudget
+}
+
+// writeRunsSpent answers 402 for a payment whose handler runs are spent without
+// a delivery: no offer, no Retry-After, the reason in PAYMENT-RESPONSE and the
+// plain words in the body.
+func (g *gate) writeRunsSpent(w http.ResponseWriter, updateID string, charged bool) {
+	g.setPaymentResponse(w, x402.SettleResponse{
+		Success: false, ErrorReason: errReasonAlreadyRedeemed, Transaction: updateID, Network: cantonmech.CantonMainnetCAIP2,
+	})
+	message := msgRunsSpentUncharged
+	if charged {
+		message = msgRunsSpent
+	}
+	header := w.Header()
+	header.Set(headerContentType, contentTypeJSON)
+	header.Set(headerCacheControl, cacheControlNoStore)
+	body, _ := json.Marshal(map[string]string{"error": errReasonAlreadyRedeemed, "message": message})
+	header.Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(http.StatusPaymentRequired)
+	_, _ = w.Write(body)
+}
+
+// giveBackRun gives the request's run back.
+func (g *gate) giveBackRun(ctx context.Context, state *requestState) {
+	state.mu.Lock()
+	run := state.run
+	state.run = 0
+	state.mu.Unlock()
+	if run > 0 {
+		g.ledger.giveBackRun(ctx, state.identity.canonicalHash, run, state.token)
+	}
+}
+
+// learnOutcome asks /settle, with the bytes of the payment, for an attempt whose
+// outcome is unknown, whether or not the payer is still there. It returns true
+// when the payment settled: the record becomes settled and the handler may run.
+// Otherwise it answers: 402 for a definite refusal, 503 when the outcome stays
+// unknown or the settled record cannot be stored.
+func (g *gate) learnOutcome(ctx context.Context, w http.ResponseWriter, state *requestState) bool {
+	payload, requirements := state.paymentBytes()
+	resp, err := g.facilitator.Settle(ctx, payload, requirements)
+	reason, updateID, payer := "", "", ""
+	var settleError *x402.SettleError
+	switch {
+	case errors.As(err, &settleError):
+		reason, updateID, payer = settleError.ErrorReason, settleError.Transaction, settleError.Payer
+	case err == nil && resp != nil:
+		reason, updateID, payer = resp.ErrorReason, resp.Transaction, resp.Payer
+	}
+	settled := err == nil && resp != nil && resp.Success
+	switch {
+	case (settled || reason == errReasonAlreadySettled) && updateID != "":
+		record := Record{State: StateSettled, UpdateID: updateID, Payer: firstNonEmpty(payer, state.currentPayer()),
+			Digest: paymentDigest(payload, requirements)}
+		if err := g.scheme.saveSettled(ctx, state, record); err != nil {
+			_ = g.scheme.withhold(ctx, state, updateID, err)
+			g.writeOutcomeUnknown(w, updateID)
+			return false
+		}
+		state.prior = &record
+		return true
+	case settled || reason == errReasonAlreadySettled || isUnknownOutcome(resp, err):
+		// Pending, unanswered, or settled without an updateId: the outcome stays unknown.
+		g.writeOutcomeUnknown(w, firstNonEmpty(state.identity.preparedTxHash, state.view().lastTx))
+		return false
+	case !g.scheme.clearAttempt(ctx, state, payload, requirements):
+		// Not this attempt's refusal (other bytes, too old, or unreadable): the money may have moved.
+		g.writeOutcomeUnknown(w, state.identity.preparedTxHash)
+		return false
+	}
+	g.setPaymentResponse(w, x402.SettleResponse{Success: false, ErrorReason: reason, Network: cantonmech.CantonMainnetCAIP2})
+	writeGateError(w, http.StatusPaymentRequired, x402.ErrCodeSettlementFailed)
+	return false
+}
+
 // onSettled runs inside the SDK after a successful settle. It adds the
 // handler's own headers to the response, and merges private into whatever
 // Cache-Control the handler set.
@@ -452,6 +595,14 @@ func (g *gate) onSettleFailed(w http.ResponseWriter, r *http.Request, _ error) {
 	prepared := snapshot.identity.preparedTxHash
 	if prepared == "" {
 		prepared = snapshot.lastTx
+	}
+	if (snapshot.notCharged || snapshot.settleUnknown || snapshot.withheld) && state.lastRun() {
+		updateID := snapshot.withheldTx
+		if updateID == "" && snapshot.prior != nil {
+			updateID = snapshot.prior.UpdateID
+		}
+		g.writeRunsSpent(w, updateID, !snapshot.notCharged || snapshot.prior != nil)
+		return
 	}
 
 	switch {

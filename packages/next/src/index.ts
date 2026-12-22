@@ -348,7 +348,7 @@ export function withCantonPayment<TCtx = unknown>(
       }
       const first = await redeemed.claim(ticket);
       if (!first) {
-        return paymentRequired(request, config, "payment_already_redeemed");
+        return redeemedResponse(ticket, requirements.network);
       }
       // The payer left while the ticket was being claimed: give it back and
       // run nothing, as before the claim.
@@ -378,28 +378,46 @@ export function withCantonPayment<TCtx = unknown>(
     // The error is re-thrown unchanged. Swallowing it would turn a merchant
     // bug into a silent success, and Next's own error handling is the right
     // place for it.
-    const release = async (): Promise<void> => {
-      if (!redeemed?.release) return;
+    //
+    // A give-back spends one of the payment's two extra runs, kept as markers in
+    // the redeemed store (see the express middleware); a 429 from the
+    // merchant's limiter spends nothing. It reports whether no run was left.
+    const release = async (spend: boolean): Promise<boolean> => {
+      if (!redeemed?.release) return false;
+      const ticket = settleJson.transaction as string;
       // A store that fails to release must not replace the merchant's real
       // error with its own; the payer is no worse off than before this fix.
       try {
-        await redeemed.release(settleJson.transaction as string);
+        if (spend && !(await spendExtraRun(redeemed, ticket))) return true;
+        await redeemed.release(ticket);
       } catch {
         /* keep the original failure */
       }
+      return false;
     };
     let original: Response;
     try {
       original = await handler(request, context);
     } catch (err) {
-      await release();
+      await release(true);
       throw err;
     }
     // A 5xx the handler RETURNED is the same failure as one it threw: in Next
     // an upstream error is usually `return Response.json(..., { status: 502 })`,
     // which kept the ticket spent, so the payer who paid was refused
     // payment_already_redeemed on every retry. Express gives it back on 5xx.
-    if (original.status >= 500) await release();
+    // On the last run no retry is left, and the payer is told so.
+    const ticket = settleJson.transaction as string;
+    if (original.status >= 500 && (await release(true))) {
+      await original.body?.cancel().catch(() => undefined);
+      return redeemedResponse(ticket, requirements.network, NOT_DELIVERED);
+    }
+    // A 429 after settlement is a 503 to retry the same payment, never a new one.
+    if (original.status === 429 && redeemed?.release) {
+      await release(false);
+      await original.body?.cancel().catch(() => undefined);
+      return limitedResponse(ticket, requirements.network);
+    }
     const headers = new Headers(original.headers);
     headers.set(HEADER_PAYMENT_RESPONSE_V2, encodeBase64Json(settleJson));
     // Paid, so private: a shared cache in front must not serve this body to the
@@ -411,6 +429,48 @@ export function withCantonPayment<TCtx = unknown>(
       headers,
     });
   };
+}
+
+/** The markers of the two extra runs a payment can spend on give-backs. */
+const EXTRA_RUNS = ["r1", "r2"];
+
+/** Claim the first free extra run of a ticket; false when both are spent. */
+async function spendExtraRun(redeemed: RedeemedStore, ticket: string): Promise<boolean> {
+  for (const run of EXTRA_RUNS) if (await redeemed.claim(`${ticket}:${run}`)) return true;
+  return false;
+}
+
+const NOT_DELIVERED = "the content was not delivered, and this payment cannot be served again: do NOT pay again";
+
+/**
+ * The final answer for a payment that was served or whose runs are spent: 402
+ * without an offer, so no client pays again from it, and the updateId in
+ * PAYMENT-RESPONSE.
+ */
+function redeemedResponse(
+  ticket: string,
+  network: string,
+  message = "this payment cannot be served again"
+): Response {
+  const headers = new Headers({ "Content-Type": "application/json", "Cache-Control": "no-store" });
+  headers.set(
+    HEADER_PAYMENT_RESPONSE_V2,
+    encodeBase64Json({ success: false, errorReason: "payment_already_redeemed", transaction: ticket, network })
+  );
+  return new Response(JSON.stringify({ error: "payment_already_redeemed", message }), { status: 402, headers });
+}
+
+/** A 429 after settlement: 503 to retry the same payment, as the express middleware answers. */
+function limitedResponse(ticket: string, network: string): Response {
+  const headers = new Headers({ "Content-Type": "application/json", "Cache-Control": "no-store", "Retry-After": "3" });
+  headers.set(
+    HEADER_PAYMENT_RESPONSE_V2,
+    encodeBase64Json({ success: false, errorReason: "settlement_pending", transaction: ticket, network })
+  );
+  return new Response(
+    JSON.stringify({ error: "the merchant is rate limiting: do NOT pay again; retry the same payment" }),
+    { status: 503, headers }
+  );
 }
 
 function paymentRequired(

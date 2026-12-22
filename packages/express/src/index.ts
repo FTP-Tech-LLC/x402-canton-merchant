@@ -717,7 +717,7 @@ export function cantonPaymentMiddleware(
       }
       const first = await redeemed.claim(ticket);
       if (!first) {
-        respond402WithRequired(req, res, config, "payment_already_redeemed");
+        respondRedeemed(res, ticket, requirements.network);
         return;
       }
       if (clientGone) {
@@ -749,21 +749,26 @@ export function cantonPaymentMiddleware(
       // handler sends when a handler throws, the case next's catch covers) or a
       // request the router did not serve (below). A 2xx, a 3xx, and a 4xx the
       // handler chose deliberately all keep the ticket claimed: the merchant
-      // answered, and re-delivery is not owed.
+      // answered, and re-delivery is not owed. A 429 is the merchant's limiter:
+      // it gives the ticket back without spending anything, and goes out as 503
+      // "retry the same payment", since the payment already settled.
       //
-      // A connection that drops after the handler started, before any header
-      // went out (the payer's client or a proxy timing out on a slow handler),
-      // gives the ticket back ONCE per payment. It used to come back every
-      // time, and node does not stop a handler when its client leaves: re-sending
-      // the same header and closing early ran the handler again for one payment,
-      // as often as the facilitator answered the repeat. Never giving it back
-      // cost an honest payer behind a 60 s proxy timeout the whole payment. One
-      // return bounds a payment to two runs of the handler and keeps that retry.
+      // Every other give-back (a 5xx, a connection that drops after the handler
+      // started and before any header went out, a 4xx from middleware) spends
+      // one of TWO extra runs, kept as markers in the redeemed store itself, so
+      // the bound holds across processes that share it. They used to come back
+      // every time: node does not stop a handler when its client leaves, and
+      // the payment is not bound to the query, so re-sending the same header
+      // and closing early, or with a query that makes the handler fail, ran the
+      // handler again for one payment, as often as the facilitator answered the
+      // repeat. Three runs cover our client's two re-sends of a payment
+      // answered 5xx.
       //
       // A release that itself fails must not become the visible failure — the
       // payer is no worse off than before this existed, same rule as next.
       if (redeemed.release) {
         let settled = false; // this listener, not the payment: fire once
+        const limited = limitedAs503(res, ticket, requirements.network);
         res.on("close", () => {
           if (settled) return;
           settled = true;
@@ -782,33 +787,29 @@ export function cantonPaymentMiddleware(
           //
           // So a 4xx from middleware (`req.route` unset: a 404 from the router,
           // a 401 from auth or a 400 from a body parser mounted with app.use
-          // after this gate) returns the ticket, ONCE per ticket in this
-          // process: a handler mounted with app.use may answer a 4xx as its
-          // paid answer (a 409 "taken", a 404 "not registered"), and the
-          // payment is not bound to the query, so returning it every time would
-          // let one payment buy any number of those answers. One return keeps
-          // the payer's retry. So does a middleware redirect that fetch follows
-          // back through this gate, where the followed request claims it or,
-          // with the routing flags on, is refused (express.static's redirect
-          // from /files/docs to /files/docs/). Any other 3xx, and a route
-          // handler's, keeps it spent:
-          // a redirect elsewhere may be the delivery itself (a signed download
-          // URL).
+          // after this gate) returns the ticket and spends an extra run: a
+          // handler mounted with app.use may answer a 4xx as its paid answer (a
+          // 409 "taken", a 404 "not registered"), and the payment is not bound
+          // to the query, so returning it for free would let one payment buy
+          // any number of those answers. A middleware redirect that fetch
+          // follows back through this gate returns it for free: the followed
+          // request claims it or, with the routing flags on, is refused
+          // (express.static's redirect from /files/docs to /files/docs/). Any
+          // other 3xx, and a route handler's, keeps it spent: a redirect
+          // elsewhere may be the delivery itself (a signed download URL).
           const followed = followedRequest(res, method, req.originalUrl, baseUrl);
-          // Only for a response that went out: a drop has its own rule below.
-          const notServed = (): boolean =>
-            req.route === undefined &&
-            ((res.statusCode >= 400 &&
-              res.statusCode < 500 &&
-              firstRelease(middleware4xxReleases, ticket)) ||
-              (followed !== undefined &&
+          const status = limited() ? 429 : res.statusCode;
+          const free =
+            res.headersSent &&
+            (status === 429 ||
+              (req.route === undefined &&
+                followed !== undefined &&
                 (gated(followed.method, followed.path) !== undefined ||
                   ((strict || caseSensitive) && looseGated(followed.method, followed.path) !== undefined))));
-          const notDelivered = res.headersSent
-            ? res.statusCode >= 500 || notServed()
-            : firstRelease(dropReleases, ticket);
-          if (!notDelivered) return;
-          void Promise.resolve(redeemed.release?.(ticket)).catch(() => {
+          const spend =
+            !res.headersSent || status >= 500 || (req.route === undefined && status >= 400 && status < 500);
+          if (!free && !spend) return;
+          void giveBack(redeemed, ticket, !free).catch(() => {
             /* keep the merchant's failure, not ours */
           });
         });
@@ -839,24 +840,75 @@ export function cantonPaymentMiddleware(
   };
 }
 
+/** The markers of the two extra runs a payment can spend on give-backs. */
+const EXTRA_RUNS = ["r1", "r2"];
+
+/** Claim the first free extra run of a ticket; false when both are spent. */
+async function spendExtraRun(redeemed: RedeemedStore, ticket: string): Promise<boolean> {
+  for (const run of EXTRA_RUNS) if (await redeemed.claim(`${ticket}:${run}`)) return true;
+  return false;
+}
+
+/** Give the ticket back, spending an extra run unless the give-back is free. */
+async function giveBack(redeemed: RedeemedStore, ticket: string, spend: boolean): Promise<void> {
+  if (spend && !(await spendExtraRun(redeemed, ticket))) return;
+  await redeemed.release?.(ticket);
+}
+
 /**
- * Tickets already given back once, for a connection that dropped before any
- * header went out and for a 4xx from middleware (see the release listener). Remembered per process for a day, long enough to outlive any
- * payment's deadline; bounded so a flood of payments cannot grow them without
- * limit.
+ * The final answer for a payment that was served or whose runs are spent: 402
+ * without an offer, so no client pays again from it, and the updateId in
+ * PAYMENT-RESPONSE.
  */
-const dropReleases = new Map<string, number>();
-const middleware4xxReleases = new Map<string, number>();
-/** True the first time `ticket` is recorded in `seen`; false after. */
-function firstRelease(seen: Map<string, number>, ticket: string): boolean {
-  const now = Date.now();
-  if (seen.has(ticket)) return false;
-  if (seen.size >= 100_000) {
-    for (const [t, at] of seen) if (now - at > 86_400_000) seen.delete(t);
-    if (seen.size >= 100_000) return false;
-  }
-  seen.set(ticket, now);
-  return true;
+function respondRedeemed(res: Response, ticket: string, network: string): void {
+  res.setHeader(
+    HEADER_PAYMENT_RESPONSE_V2,
+    encodeBase64Json({ success: false, errorReason: "payment_already_redeemed", transaction: ticket, network })
+  );
+  res.status(402).json({ error: "payment_already_redeemed", message: "this payment cannot be served again" });
+}
+
+const LIMITED_BODY = JSON.stringify({
+  error: "the merchant is rate limiting: do NOT pay again; retry the same payment",
+});
+
+/**
+ * A 429 after settlement goes out as 503 "retry the same payment": the payment
+ * settled and its ticket is given back, and a client that answers a 429 with a
+ * new payment pays twice. Returns whether it happened.
+ */
+function limitedAs503(res: Response, ticket: string, network: string): () => boolean {
+  const { writeHead, write, end } = res;
+  let limited = false;
+  res.writeHead = function (this: Response, ...args: unknown[]) {
+    if ((typeof args[0] === "number" ? args[0] : this.statusCode) !== 429) {
+      return writeHead.apply(this, args as Parameters<Response["writeHead"]>);
+    }
+    limited = true;
+    for (const name of this.getHeaderNames()) this.removeHeader(name);
+    this.setHeader("Content-Type", "application/json");
+    this.setHeader("Cache-Control", "no-store");
+    this.setHeader("Retry-After", "3");
+    this.setHeader("Content-Length", String(Buffer.byteLength(LIMITED_BODY)));
+    this.setHeader(
+      HEADER_PAYMENT_RESPONSE_V2,
+      encodeBase64Json({ success: false, errorReason: "settlement_pending", transaction: ticket, network })
+    );
+    return writeHead.call(this, 503);
+  } as Response["writeHead"];
+  res.write = function (this: Response, ...args: unknown[]) {
+    if (!this.headersSent && this.statusCode === 429) this.writeHead(429);
+    if (!limited) return write.apply(this, args as Parameters<Response["write"]>);
+    const done = args.find((a) => typeof a === "function") as (() => void) | undefined;
+    if (done) process.nextTick(done);
+    return true;
+  } as Response["write"];
+  res.end = function (this: Response, ...args: unknown[]) {
+    if (!this.headersSent && this.statusCode === 429) this.writeHead(429);
+    if (!limited) return end.apply(this, args as Parameters<Response["end"]>);
+    return end.call(this, LIMITED_BODY, "utf8", args.find((a) => typeof a === "function") as (() => void) | undefined);
+  } as Response["end"];
+  return () => limited;
 }
 
 /**

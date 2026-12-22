@@ -34,8 +34,9 @@ export default tseslint.config(
     },
   },
   {
-    // Tests can be slightly looser — mock typing often needs `any`.
-    files: ["**/*.test.ts"],
+    // Tests and test helpers (src/**/testing/) can be slightly looser — mock
+    // typing often needs `any`.
+    files: ["**/*.test.ts", "**/testing/**/*.ts"],
     rules: {
       "@typescript-eslint/no-explicit-any": "off",
       "@typescript-eslint/no-unused-vars": "off",

@@ -9,7 +9,7 @@ The details behind the [README](README.md): what the payer sees, how stores and 
 - While the facilitator cannot verify, the payer gets 503 `verification unavailable: nothing was settled`. With a full memory store the payer gets 503 `nothing was charged` before any settle.
 - A 4xx or 5xx from your handler is not charged and passes through. Answer 429 for an over-limit payer.
 - A 3xx becomes 502 and is not charged. `SettleOnRedirect` changes that.
-- A payer who disconnects before the settle is not charged and may resend the payment until its deadline. A handler can therefore run for one payment more than once.
+- A payer who disconnects before the settle is not charged and may resend the payment until its deadline. Each resend that runs your handler counts toward the payment's three runs (see Runs per payment).
 - `HEAD` with a payment is answered 405, because a HEAD cannot receive the response. Send the payment with GET.
 - A browser gets a small page with the Canton amount. Everyone else gets the JSON 402.
 - Paid responses are held in memory about three times their size until written. Keep them small: there is no streaming.
@@ -22,22 +22,32 @@ The details behind the [README](README.md): what the payer sees, how stores and 
 
 - A replay gets 402 `payment_already_redeemed`.
 - A duplicate sent while the first is running gets 503 `payment in progress`.
-- 503 `... do NOT pay again; retry the same payment` means the payment may have moved. The client resends the same signature and is served once, even after the payment's deadline.
+- 503 `... do NOT pay again; retry the same payment` means the payment may have moved. The client resends the same signature, and a resend within the payment's three runs is served once, even after the payment's deadline.
 - That needs a store that survives restarts. The default memory store forgets deliveries and owed retries on restart, so a replay inside the deadline is delivered again.
 - With Redis, a process restart between the facilitator's commit and the gate's record can still end in a refusal after the deadline.
 - A Redis outage that outlasts the process does the same. A retry inside the deadline is served.
 - The retry runs your handler again. Make paid side effects idempotent per payment.
 - If your handler answers 4xx or 5xx on that retry, the gate answers 503 instead, so the charge is not hidden.
-- `canton.IsRetry(ctx)` tells a limiter to let the retry through. A per-payer 429 on a retry is turned into that 503 and keeps being refused while the limiter refuses.
-- A handler that refuses every retry of a recorded payment holds that payment at 503 for 26 hours. Answer `IsRetry` requests the way the first run did.
-- The same hold happens if the Store cannot delete an attempt right after /settle refused it (nothing moved).
-- The stale attempt stays until its 26 h TTL, and a retry of those bytes skips /verify.
-- A handler refusal on that retry is answered 503. No background job clears the attempt.
+- `canton.IsRetry(ctx)` tells a limiter to let the retry through. A per-payer 429 on a retry is turned into that 503 and spends no run: the payment keeps being refused while the limiter refuses.
+- A handler that refuses every retry of a recorded payment spends the payment's runs, and the payment then gets the final 402. Answer `IsRetry` requests the way the first run did.
+- If the Store cannot delete an attempt right after /settle refused it (nothing moved), the stale attempt stays until its 26 h TTL. A retry of those bytes skips /verify and asks /settle again before your handler runs, and the refusal comes back as 402. No background job clears the attempt.
 - A claim is confirmed delivered only after the response was written. The claim is then marked, off the response path.
 - A claim of another request that is not marked (mid-delivery, gave up, or died) answers 503 `do NOT pay again; retry the same payment`, never the final 402.
 - A process that dies between the claim and the mark leaves an unmarked claim that holds the payment at 503 for 26 hours.
 - An unknown outcome is recoverable for 23 hours (the facilitator keeps its own record for 24).
-- After that a refusal for such an attempt keeps answering 503, never 402.
+- The retry of an unknown outcome asks /settle again with the same bytes before your handler runs, also when the payer has already left. A settled answer is served, a refusal is 402 `settlement_failed`, and an outcome still unknown is 503 `do NOT pay again` without running your handler.
+- After 23 hours a refusal for such an attempt keeps answering 503, never 402.
+
+## Runs per payment
+
+- One payment runs your handler at most three times: the first request and two resends of the same signature, as many as the FTP client sends after a 5xx. Make paid side effects idempotent per payment.
+- Every run counts, also one whose payer left, whose write failed, whose retry your handler refused, or a resend after a payer left before settle (nothing charged).
+- A 429 from your handler, and a payer who left before your handler started, spend no run.
+- Runs are counted in the Store under the payment's hash, shared by every instance on that Store. A run of a payment that has no record yet lives an hour plus the request budget: the payer sets the payment's deadline, a facilitator accepts one up to an hour ahead, and the gate cannot read it. Once the payment is recorded, its runs live as long as its record (26 hours).
+- A custom Store's `MarkDelivered`, and a custom `RedisClient`'s `Set`, must overwrite whatever the key holds with the ttl given, like `SET` (the built-in stores do). The gate keeps the runs of earlier requests with the record through it. A compare-and-set version lets them lapse after about an hour, and a payment that is recorded but not yet delivered could then run your handler up to three more times.
+- After the third run the same payment is answered 402 `payment_already_redeemed` before your handler runs: no offer, no Retry-After, and the updateId in PAYMENT-RESPONSE when the payment settled. The body says whether the payment was charged.
+- On the third run, an answer that would tell the payer to retry the same payment is that final 402 instead: no run is left for the retry.
+- A Store failure while a run is counted answers 503 before your handler runs: nothing runs uncounted.
 
 ## Paths and mounting
 
@@ -67,7 +77,7 @@ The details behind the [README](README.md): what the payer sees, how stores and 
 ## Stores and Redis
 
 - The default store is in memory and forgets everything on restart. Use Redis for production, with one process too.
-- It holds about 100,000 paid calls per 26 hours (about 70 MB). `WithMaxEntries(n)` changes that: n counts entries, two per paid call.
+- It holds about 66,000 paid calls per 26 hours (about 70 MB). `WithMaxEntries(n)` changes that: n counts entries, three per paid call (record, claim and its run) and one more for each failed run before it.
 - Services with the same `payTo` and terms must share one store, or use different memos. Two separate stores would accept each other's payments.
 - When the memory store is full it answers new payments 503 `nothing was charged` before it settles anything, and still serves the retries of payments it holds.
 - `goredis.NewStore(client, prefix)` takes a go-redis v9 client: one Redis, a Cluster or a Sentinel failover client. Every operation touches one key.
@@ -96,7 +106,7 @@ The details behind the [README](README.md): what the payer sees, how stores and 
 
 ## Lifetime and shutdown
 
-- A process that dies mid-settle leaves a lock that lapses within `RequestBudget` (475 s of the 505 s default). A retry before then gets 503 `payment in progress`.
+- A process that dies mid-settle leaves a lock that lapses within `RequestBudget` (535 s of the 565 s default). A retry before then gets 503 `payment in progress`.
 - While the process lives, a background reconciler releases claims and locks a Store outage left behind. It also writes records kept only in memory to the Store, so a Redis blip heals within seconds of Redis answering.
 - The one exception is the stale attempt above: a failed delete of a refused attempt is not retried.
 - `NewMiddleware` binds the reconciler to its `ctx`. `canton.NewGate` gives it its own lifetime, so a startup ctx (a signal ctx, one with a timeout) is fine.
@@ -111,7 +121,7 @@ The details behind the [README](README.md): what the payer sees, how stores and 
 
 ## Timeouts and proxies
 
-- `canton.RequestBudget(cfg)` is the longest one paid request can take: 505 s with defaults.
+- `canton.RequestBudget(cfg)` is the longest one paid request can take: 565 s with defaults.
 - Use it as the minimum for your proxy's read timeout and for the shutdown grace.
 - The platform's stop timeout counts too: `docker stop -t`, Kubernetes `terminationGracePeriodSeconds`. Their defaults (10 s, 30 s) are far below it.
 - One /settle can take about 57 s. A stop inside the budget can end a paid request mid-settle.
