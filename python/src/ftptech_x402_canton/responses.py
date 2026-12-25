@@ -42,7 +42,9 @@ ERR_REASON_ALREADY_REDEEMED = "payment_already_redeemed"
 # contract with clients: "do NOT pay again" tells a client not to start a new
 # payment, and "retry the same payment" tells it to resend the same signature.
 MSG_OUTCOME_UNKNOWN = "payment outcome unknown: do NOT pay again; retry the same payment"
-MSG_VERIFY_UNAVAILABLE = "verification unavailable: nothing was settled; retry the same payment"
+MSG_VERIFY_UNAVAILABLE = (
+    "verification unavailable: this request settled nothing; retry the same payment"
+)
 MSG_PAYMENT_IN_PROGRESS = "payment in progress: retry the same payment"
 MSG_STORE_UNAVAILABLE = "payment state unavailable: do NOT pay again; retry the same payment"
 MSG_STORE_FULL = "payment state unavailable: nothing was charged; retry the same payment"

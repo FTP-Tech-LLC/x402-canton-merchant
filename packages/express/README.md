@@ -66,8 +66,8 @@ app.listen(3000);
 - A 429 from your handler goes out as 503 `do NOT pay again; retry the same payment` with `Retry-After`, in place of your answer, and does not count: the payment has already settled. This needs a `redeemed` store with `release`, as the default one has; without it the 429 goes out as it is, with a successful PAYMENT-RESPONSE.
 - After the third run the same payment gets 402 `payment_already_redeemed` with the updateId and no offer.
 - Mount auth and body parsers before the gate: a request they reject is never charged. After it, a 4xx from middleware gives the payment back within the same three runs; inside a route (`app.post(path, express.json(), handler)`) it counts as served.
-- A 502 means the facilitator could not confirm the payment, for example `settlement_pending`. The payer retries the same payment and never pays again.
-- The payment header is 8 to 10 KiB. Every proxy in front must accept 16 KiB: nginx `large_client_header_buffers 4 16k;`, Node `--max-http-header-size=32768`.
+- A 502 means the facilitator could not confirm the payment, for example `settlement_pending`. The payer retries the same payment and never pays again. For an hour the process that settled it serves that retry past the payment's deadline too.
+- The payment header is 8 to 10 KiB, 22 KiB for a payment in Circle's USDC. Every proxy in front must accept 16 KiB, or 32 KiB for USDC: nginx `large_client_header_buffers 4 32k;`, Node `--max-http-header-size=32768`.
 - The preapproval lasts 30 days, and payments to an expired one fail. Run `preapproval` again before then; `--force` renews early.
 - `~/.canton-agent/wallet.json` holds the key of the party you are paid to. Back it up with `npx @ftptech/canton-agent-wallet export`.
 - Express 4 or 5.

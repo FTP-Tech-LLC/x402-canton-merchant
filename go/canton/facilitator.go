@@ -60,6 +60,11 @@ func (c *facilitatorClient) Verify(ctx context.Context, payload, requirements []
 		state.beginCall(false)
 	}
 	resp, err := c.inner.Verify(ctx, payload, requirements)
+	if state != nil && resp != nil && !resp.IsValid && resp.InvalidReason == errReasonAlreadySettled {
+		state.mu.Lock()
+		state.alreadySettled = true
+		state.mu.Unlock()
+	}
 	if err == nil || state == nil {
 		return resp, err
 	}

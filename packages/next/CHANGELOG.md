@@ -1,5 +1,26 @@
 # @ftptech/x402-canton-next
 
+## 0.2.12
+
+### Patch Changes
+
+- 9dd9d71: A payment that was sent to `/settle` and neither refused nor served gets no second offer. When the payer retries it, the middleware asks `/settle` again, also after the payment's deadline. Before, `/verify` answered `invalid_exact_canton_expired` and the payer was offered a new payment, although the first one may have settled. When `/verify` answers `invalid_exact_canton_payment_already_settled`, as our facilitator does for a payment it has settled whose deadline has passed, the 402 carries that reason and no offer.
+  
+  A 502 says "settled nothing" only about its own request.
+  
+  In Express, a middleware redirect to another paid path takes one of the payment's three handler runs. Adding a trailing slash, as `express.static` does for a directory, stays free.
+- Updated dependencies [9dd9d71]
+- Updated dependencies [9a51b77]
+  - @ftptech/x402-canton-core@1.12.0
+
+## 0.2.11
+
+### Patch Changes
+
+- dbe6bf7: README: a server that takes Circle's USDC has to accept a request header of 32 KiB. The other tokens stay within 16.
+- Updated dependencies [dbe6bf7]
+  - @ftptech/x402-canton-core@1.11.0
+
 ## 0.2.10
 
 ### Patch Changes

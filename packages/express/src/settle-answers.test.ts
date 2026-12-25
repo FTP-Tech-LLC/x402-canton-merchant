@@ -8,6 +8,7 @@ import { createRequire } from "node:module";
 import request from "supertest";
 import express5 from "express";
 import {
+  HEADER_PAYMENT_REQUIRED_V2,
   HEADER_PAYMENT_RESPONSE_V2,
   HEADER_PAYMENT_SIGNATURE_V2,
   createInMemoryRedeemedStore,
@@ -47,17 +48,24 @@ const signature = encodeBase64Json({
 let seq = 0;
 
 /** /settle answers from `answers` in turn, the last one forever: a body, or
- *  [status, body]. */
-type Answer = Record<string, unknown> | [number, Record<string, unknown>];
-function facilitator(answers: Answer[]) {
+ *  [status, body], or an error to throw. /verify is valid `validFor` times,
+ *  then refuses with `reason`: the payment's deadline has passed. */
+type Answer = Record<string, unknown> | [number, Record<string, unknown>] | Error;
+function facilitator(answers: Answer[], validFor = Infinity, reason = "expired") {
   let i = 0;
+  let verifies = 0;
   return vi.fn(async (input: RequestInfo | URL) => {
-    if (String(input).endsWith("/verify")) return Response.json({ isValid: true, payer: PAYER });
+    if (String(input).endsWith("/verify")) {
+      return Response.json(verifies++ < validFor ? { isValid: true, payer: PAYER } : { isValid: false, invalidReason: reason });
+    }
     const a = answers[Math.min(i, answers.length - 1)]!;
     i += 1;
+    if (a instanceof Error) throw a;
     return Array.isArray(a) ? Response.json(a[1], { status: a[0] }) : Response.json(a);
   });
 }
+const unknown: Answer = [503, { error: "settle_outcome_unknown" }];
+const refused = Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error("connect"), { code: "ECONNREFUSED" }) });
 const settles = (f: ReturnType<typeof facilitator>) => f.mock.calls.filter((c) => String(c[0]).endsWith("/settle")).length;
 
 const ok = (id: string) => ({ success: true, transaction: id, payer: PAYER, network: "canton:devnet" });
@@ -90,6 +98,7 @@ describe.each([
     return a;
   };
   const paid = (a: ReturnType<typeof app>) => request(a).get("/api/data").set(HEADER_PAYMENT_SIGNATURE_V2, signature);
+  const offers = (r: request.Response) => r.headers[HEADER_PAYMENT_REQUIRED_V2.toLowerCase()] !== undefined;
 
   it("a refusal that names the settled updateId is that payment's ticket: served once, then refused", async () => {
     const id = `upd-already-${++seq}`;
@@ -150,5 +159,63 @@ describe.each([
     expect(r.status).toBe(502);
     expect(r.body.error).toMatch(/do NOT pay again/);
     expect(settles(fetch)).toBe(4);
+  });
+
+  it("past its deadline, a payment whose outcome was unknown is served, then offered again", async () => {
+    const id = `upd-late-${++seq}`;
+    const a = app(facilitator([unknown, already(id)], 1), createInMemoryRedeemedStore());
+    expect((await paid(a)).status).toBe(502);
+    expect((await paid(a)).status).toBe(200);
+    const spent = await paid(a);
+    expect(spent.status).toBe(402);
+    expect(offers(spent)).toBe(true);
+  });
+
+  it("past its deadline, a payment whose delivery failed is served, on its three runs", async () => {
+    const id = `upd-late-${++seq}`;
+    let runs = 0;
+    const a = app(facilitator([ok(id), already(id)], 1), createInMemoryRedeemedStore(), (_req, res) => {
+      runs++;
+      res.status(502).json({ error: "upstream down" });
+    });
+    for (let i = 0; i < 3; i++) expect((await paid(a)).status).toBe(502);
+    const spent = await paid(a);
+    expect(spent.status).toBe(402);
+    expect(offers(spent)).toBe(false);
+    expect(runs).toBe(3);
+  });
+
+  it("past its deadline, a payment never sent to /settle, or refused by it, gets the offer", async () => {
+    const late = facilitator([], 0);
+    expect(offers(await paid(app(late, createInMemoryRedeemedStore())))).toBe(true);
+    expect(settles(late)).toBe(0);
+    const dead = facilitator([unknown, { success: false, errorReason: "invalid_exact_canton_execute_failed" }], 1);
+    const a = app(dead, createInMemoryRedeemedStore());
+    expect((await paid(a)).status).toBe(502);
+    expect(offers(await paid(a))).toBe(false);
+    expect(offers(await paid(a))).toBe(true);
+    expect(settles(dead)).toBe(2);
+  });
+
+  it("a payment /verify calls settled gets no offer, unless this process still owes it", async () => {
+    const settled = "invalid_exact_canton_payment_already_settled";
+    const elsewhere = facilitator([], 0, settled);
+    const refusal = await paid(app(elsewhere, createInMemoryRedeemedStore()));
+    expect(refusal.status).toBe(402);
+    expect(refusal.body).toEqual({ error: settled });
+    expect(offers(refusal)).toBe(false);
+    expect(settles(elsewhere)).toBe(0);
+    const here = app(facilitator([unknown, already(`upd-owed-${++seq}`)], 1, settled), createInMemoryRedeemedStore());
+    expect((await paid(here)).status).toBe(502);
+    expect((await paid(here)).status).toBe(200);
+  });
+
+  it("'settled nothing' is said only when no /settle of this process got through", { timeout: 15_000 }, async () => {
+    const down = app(facilitator([refused]), createInMemoryRedeemedStore());
+    expect((await paid(down)).body.error).toMatch(/settled nothing/);
+    expect((await paid(down)).body.error).toMatch(/settled nothing/);
+    const restarted = app(facilitator([pending, refused]), createInMemoryRedeemedStore());
+    expect((await paid(restarted)).body.error).toMatch(/do NOT pay again/);
+    expect((await paid(restarted)).body.error).toMatch(/do NOT pay again/);
   });
 });

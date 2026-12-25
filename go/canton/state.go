@@ -42,6 +42,7 @@ type requestState struct {
 
 	settleCalls       int
 	verifyUnavailable bool
+	alreadySettled    bool // /verify refused the payment as settled before
 	settleUnknown     bool // outcome unknown after the settle budget
 	// withheld: money moved but the response is not delivered (a Store failure, or
 	// a payer who looks gone). The gate answers 503 with the updateId.

@@ -1850,7 +1850,7 @@ describe("cantonPaymentMiddleware — a facilitator that does not answer cleanly
     const res = await request(app).get("/api/data").set(paid);
     expect(res.status).toBe(502);
     expect(res.body.error).toMatch(/never left this server/i);
-    expect(res.body.error).toMatch(/nothing was settled/i);
+    expect(res.body.error).toMatch(/settled nothing/i);
     expect(res.body.error).not.toMatch(/do NOT pay again/i);
   });
 
@@ -2332,13 +2332,18 @@ describe("content served by middleware keeps the ticket spent", () => {
     expect(first.status).toBe(301);
     expect(first.headers.location).toBe("/reports/");
     await vi.waitFor(() => expect(release).toHaveBeenCalledWith("u-dir"));
+    // Free, however many times: it takes none of the payment's three runs.
+    for (let i = 0; i < 4; i++) {
+      expect((await request(app).get("/reports").set(HEADER_PAYMENT_SIGNATURE_V2, hdr)).status).toBe(301);
+      await new Promise((r) => setTimeout(r, 10));
+    }
 
     // fetch follows the redirect with the same PAYMENT-SIGNATURE.
     const followed = await request(app).get("/reports/").set(HEADER_PAYMENT_SIGNATURE_V2, hdr);
     expect(followed.status).toBe(200);
     expect(followed.text).toBe("<h1>reports</h1>");
-    // Both /settle calls carry the same signed payment: one settle, replayed.
-    expect(settles).toHaveLength(2);
+    // Every /settle call carries the same signed payment: one settle, replayed.
+    expect(settles).toHaveLength(6);
     expect(new Set(settles).size).toBe(1);
   });
 
@@ -2410,7 +2415,60 @@ describe("content served by middleware keeps the ticket spent", () => {
     expect(redeemedError(replay)).toBe("payment_already_redeemed");
   });
 
-  it("a middleware redirect out of the gate's mount keeps the ticket spent", async () => {
+  describe.each([
+    ["GET", "/orders", 303, "/receipt", ["GET /orders", "GET /receipt"]],
+    ["POST", "/orders", 303, "/receipt", ["POST /orders", "GET /receipt"]],
+    ["GET", "/v1/report", 308, "/v2/report", ["GET /v1/report", "GET /v2/report"]],
+    ["GET", "/report/", 301, "/report", ["GET /report"]],
+  ] as const)("a middleware redirect of %s %s (%i) to the paid %s", (method, from, status, to, paid) => {
+    function redirecting() {
+      const runs = { from: 0, to: 0 };
+      const app = express();
+      app.use(
+        cantonPaymentMiddleware({
+          routes: Object.fromEntries(paid.map((route) => [route, { accepts: [requirements()] }])),
+          facilitatorUrl: FACILITATOR,
+          fetch: replaying(),
+          redeemed: createInMemoryRedeemedStore(),
+        })
+      );
+      app.use((req, res, next) => {
+        if (req.path !== from) return next();
+        runs.from++;
+        res.redirect(status, to);
+      });
+      app.get(to, (_req, res) => {
+        runs.to++;
+        res.json({ report: 1 });
+      });
+      const hdr = paymentSignature();
+      const send = async (verb: string, path: string) => {
+        const res = await (verb === "GET" ? request(app).get(path) : request(app).post(path)).set(HEADER_PAYMENT_SIGNATURE_V2, hdr);
+        await new Promise((r) => setTimeout(r, 10));
+        return res;
+      };
+      return { runs, first: () => send(method, from), followed: () => send("GET", to) };
+    }
+
+    it("is followed on the same payment, and served once", async () => {
+      const { runs, first, followed } = redirecting();
+      expect((await first()).status).toBe(status);
+      expect((await followed()).status).toBe(200);
+      expect(redeemedError(await followed())).toBe("payment_already_redeemed");
+      expect(redeemedError(await first())).toBe("payment_already_redeemed");
+      expect(runs).toEqual({ from: 1, to: 1 });
+    });
+
+    it("runs no more than three times on one payment", async () => {
+      const { runs, first } = redirecting();
+      for (let i = 0; i < 3; i++) expect((await first()).status).toBe(status);
+      expect(redeemedError(await first())).toBe("payment_already_redeemed");
+      expect(runs.from).toBe(3);
+    });
+  });
+
+  // "/free" is as long as "/paid": cut by length, it would read as the paid path.
+  it.each(["/report.json", "/free/report.json"])("a middleware redirect out of the gate's mount, to %s, keeps the ticket spent", async (to) => {
     const app = express();
     app.use(
       "/paid",
@@ -2422,7 +2480,7 @@ describe("content served by middleware keeps the ticket spent", () => {
       })
     );
     app.use("/paid", (_req, res) => {
-      res.redirect("/report.json");
+      res.redirect(to);
     });
     const { first, replay } = await serveTwice(app);
     expect(first.status).toBe(302);
@@ -2430,10 +2488,10 @@ describe("content served by middleware keeps the ticket spent", () => {
     expect(redeemedError(replay)).toBe("payment_already_redeemed");
   });
 
-  it("a route handler's redirect keeps the ticket spent", async () => {
+  it.each(["/elsewhere", "/paid/report.json?part=2"])("a route handler's redirect to %s keeps the ticket spent", async (to) => {
     const app = gated((a) => {
       a.get("/paid/report.json", (_req, res) => {
-        res.redirect("/elsewhere");
+        res.redirect(to);
       });
     }, createInMemoryRedeemedStore());
     const { first, replay } = await serveTwice(app);

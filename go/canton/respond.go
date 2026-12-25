@@ -25,7 +25,7 @@ const (
 // payment, and "retry the same payment" tells it to resend the same signature.
 const (
 	msgOutcomeUnknown     = "payment outcome unknown: do NOT pay again; retry the same payment"
-	msgVerifyUnavailable  = "verification unavailable: nothing was settled; retry the same payment"
+	msgVerifyUnavailable  = "verification unavailable: this request settled nothing; retry the same payment"
 	msgPaymentInProgress  = "payment in progress: retry the same payment"
 	msgStoreUnavailable   = "payment state unavailable: do NOT pay again; retry the same payment"
 	msgStoreFull          = "payment state unavailable: nothing was charged; retry the same payment"

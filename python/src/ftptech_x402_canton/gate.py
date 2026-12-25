@@ -40,6 +40,7 @@ from .identity import HeaderOutcome, new_token, parse_payment_header
 from .ledger import ClaimState, Ledger
 from .logs import event
 from .responses import (
+    ERR_REASON_ALREADY_SETTLED,
     HEADER_CACHE_CONTROL,
     HEADER_CONTENT_LENGTH,
     HEADER_TRANSFER_ENCODING,
@@ -488,6 +489,9 @@ class PaidRequest:
             # The SDK answers 402 for a /verify outage; a 402 tells the payer the
             # payment was refused, and a client may pay again. It is a 503.
             return gate_error(503, MSG_VERIFY_UNAVAILABLE)
+        if state is not None and state.already_settled:
+            # Settled by a request this store knows nothing of: no second offer either.
+            return gate_error(402, ERR_REASON_ALREADY_SETTLED)
         if response is None:
             return gate_error(402, "Payment required")
         return convert_instructions(response)

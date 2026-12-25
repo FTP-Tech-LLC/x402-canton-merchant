@@ -18,7 +18,7 @@ from tests.mock_facilitator import Answer, MockFacilitator, bare, pending, refus
 from tests.support import Harness, tx_hash
 
 MSG_UNKNOWN = "payment outcome unknown: do NOT pay again; retry the same payment"
-MSG_VERIFY = "verification unavailable: nothing was settled; retry the same payment"
+MSG_VERIFY = "verification unavailable: this request settled nothing; retry the same payment"
 
 UNKNOWN_KINDS = {
     "pending-503": pending(),
@@ -273,6 +273,19 @@ def test_definite_verify_refusals_stay_402(
     facilitator.verify_queue.append(Answer(400, {"error": "malformed_payload"}))
     bad_shape = harness.pay(2)
     assert bad_shape.status_code == 402
+    assert harness.runs == 0 and facilitator.count("/settle") == 0
+
+
+def test_a_payment_settled_elsewhere_gets_no_second_offer(
+    make: Callable[..., Harness], facilitator: MockFacilitator
+) -> None:
+    harness = make()
+    harness.offer()
+    reason = "invalid_exact_canton_payment_already_settled"
+    facilitator.verify_queue.append(Answer(200, {"isValid": False, "invalidReason": reason}))
+    refused = harness.pay(1)
+    assert refused.status_code == 402 and refused.json() == {"error": reason}
+    assert "payment-required" not in refused.headers
     assert harness.runs == 0 and facilitator.count("/settle") == 0
 
 

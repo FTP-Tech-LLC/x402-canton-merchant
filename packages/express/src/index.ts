@@ -35,6 +35,7 @@
  * Versioning: x402 v2 wire format only. v1 is BACKLOG.md.
  */
 
+import { createHash } from "node:crypto";
 import type { Request, RequestHandler, Response } from "express";
 import {
   HEADER_PAYMENT_REQUIRED_V2,
@@ -114,6 +115,36 @@ let processRedeemed: RedeemedStore | undefined;
 /** Waits before each retry of a `settlement_pending` settle: about 7 s in all. */
 const PENDING_RETRY_MS = [1000, 2000, 4000];
 
+/** The facilitator's refusal of a payment that settled before. */
+const ALREADY_SETTLED = "invalid_exact_canton_payment_already_settled";
+
+/** For a payment that may have settled. */
+const UNCONFIRMED =
+  "facilitator could not confirm the payment — do NOT pay again; " +
+  "retry the same payment or check the merchant's receipt";
+
+/**
+ * Payments sent to /settle and neither refused nor served since, by a hash of
+ * their header: the newest 10,000, each for an hour.
+ */
+function owedPayments() {
+  const since = new Map<string, number>();
+  return {
+    has(key: string): boolean {
+      const at = since.get(key);
+      return at !== undefined && Date.now() - at < 60 * 60_000;
+    },
+    add(key: string): void {
+      since.delete(key);
+      since.set(key, Date.now());
+      if (since.size > 10_000) since.delete(since.keys().next().value!);
+    },
+    delete(key: string): void {
+      since.delete(key);
+    },
+  };
+}
+
 /** The body of a 503 /settle when it is the scheme's `settlement_pending`
  *  answer, else null (a proxy error page, or a facilitator that cannot tell). */
 async function pendingBody(r: globalThis.Response): Promise<Record<string, unknown> | null> {
@@ -136,6 +167,7 @@ export function cantonPaymentMiddleware(
       ? null
       : (options.redeemed ??
         (processRedeemed ??= createInMemoryRedeemedStore()));
+  const owed = owedPayments();
 
   // Config-time guard (audit L1): on every advertised entry, asset must agree
   // with extra.instrumentId — otherwise the operator misconfig is silent at
@@ -503,6 +535,9 @@ export function cantonPaymentMiddleware(
       if (!res.writableEnded) clientGone = true;
     });
 
+    const paymentKey = createHash("sha256").update(sigHeader).digest("base64");
+    const wasOwed = owed.has(paymentKey);
+
     // POST /verify
     let verifyJson: { isValid?: boolean; invalidReason?: string };
     try {
@@ -525,9 +560,10 @@ export function cantonPaymentMiddleware(
       // the payment was refused when the facilitator never judged it.
       if (!r.ok) {
         res.status(502).json({
-          error:
-            "facilitator could not verify the payment — retry the SAME " +
-            "payment; nothing was settled",
+          error: wasOwed
+            ? UNCONFIRMED
+            : "facilitator could not verify the payment — retry the SAME " +
+              "payment; this request settled nothing",
         });
         return;
       }
@@ -537,7 +573,14 @@ export function cantonPaymentMiddleware(
       return;
     }
 
-    if (!verifyJson.isValid) {
+    // An owed payment past its deadline is "expired" here whatever became of
+    // it, and a 402 would offer the payer a second one: /settle knows.
+    if (!verifyJson.isValid && !wasOwed) {
+      // Settled by a request this process knows nothing of: no offer either.
+      if (verifyJson.invalidReason === ALREADY_SETTLED) {
+        res.status(402).json({ error: ALREADY_SETTLED });
+        return;
+      }
       respond402WithRequired(req, res, config, verifyJson.invalidReason);
       return;
     }
@@ -558,6 +601,7 @@ export function cantonPaymentMiddleware(
     // its outcome is not known yet; asking again lets it look the submission
     // up. Answering the payer 402 would read as "rejected" and invite a second
     // payment while the first can still commit.
+    owed.add(paymentKey);
     for (let attempt = 0; ; attempt++) {
       try {
         const r = await fetchImpl(`${facilitatorUrl}/settle`, {
@@ -594,13 +638,7 @@ export function cantonPaymentMiddleware(
         if (!r.ok) {
           const pending = r.status === 503 ? await pendingBody(r) : null;
           if (!pending) {
-            res
-              .status(502)
-              .json({
-                error:
-                  "facilitator could not confirm the payment — do NOT pay again; " +
-                  "retry the same payment or check the merchant's receipt",
-              });
+            res.status(502).json({ error: UNCONFIRMED });
             return;
           }
           settleJson = pending as typeof settleJson;
@@ -622,19 +660,17 @@ export function cantonPaymentMiddleware(
         // socket open and the request possibly delivered. That one is genuinely
         // unknown and keeps the do-NOT-pay-again wording. `connectionNeverEstablished`
         // only ever makes the safe claim: unrecognised failures fall through here.
-        if (connectionNeverEstablished(err)) {
+        // It speaks for this call only, so not after an earlier /settle got through.
+        if (!wasOwed && attempt === 0 && connectionNeverEstablished(err)) {
+          owed.delete(paymentKey);
           res.status(502).json({
             error:
               "facilitator unreachable on /settle — the request never left this " +
-              "server, so nothing was settled; retry the same payment",
+              "server and settled nothing; retry the same payment",
           });
           return;
         }
-        res.status(502).json({
-          error:
-            "facilitator could not confirm the payment — do NOT pay again; " +
-            "retry the same payment or check the merchant's receipt",
-        });
+        res.status(502).json({ error: UNCONFIRMED });
         return;
       }
       if (settleJson.errorReason === "settlement_pending" && attempt < PENDING_RETRY_MS.length) {
@@ -662,7 +698,7 @@ export function cantonPaymentMiddleware(
     // with, and it stays a refusal.
     const alreadySettled =
       settleJson.success !== true &&
-      settleJson.errorReason === "invalid_exact_canton_payment_already_settled" &&
+      settleJson.errorReason === ALREADY_SETTLED &&
       typeof settleJson.transaction === "string" &&
       settleJson.transaction.length > 0 &&
       redeemed !== null;
@@ -679,6 +715,7 @@ export function cantonPaymentMiddleware(
     // Positive confirmation only (SEC-1 / M1): a missing or non-`true`
     // `success` must NOT fall through to delivering the resource.
     if (settleJson.success !== true) {
+      if (settleJson.errorReason) owed.delete(paymentKey);
       res.status(402).json({ error: settleJson.errorReason ?? "settle failed" });
       return;
     }
@@ -792,29 +829,38 @@ export function cantonPaymentMiddleware(
           // 409 "taken", a 404 "not registered"), and the payment is not bound
           // to the query, so returning it for free would let one payment buy
           // any number of those answers. A middleware redirect that fetch
-          // follows back through this gate returns it for free: the followed
-          // request claims it or, with the routing flags on, is refused
-          // (express.static's redirect from /files/docs to /files/docs/). Any
-          // other 3xx, and a route handler's, keeps it spent: a redirect
-          // elsewhere may be the delivery itself (a signed download URL).
-          const followed = followedRequest(res, method, req.originalUrl, baseUrl);
+          // follows back through this gate returns it too: the followed request
+          // claims it or, with the routing flags on, is refused. It spends an
+          // extra run, unless it only adds a slash (express.static's redirect
+          // from /files/docs to /files/docs/), as a handler mounted with app.use
+          // may do its work and then redirect. Any other 3xx, and a route
+          // handler's, keeps it spent: a redirect elsewhere may be the delivery
+          // itself (a signed download URL).
+          const followed = req.route === undefined ? followedRequest(res, method, req.originalUrl, baseUrl) : undefined;
+          const back =
+            followed !== undefined &&
+            (gated(followed.method, followed.path) !== undefined ||
+              ((strict || caseSensitive) && looseGated(followed.method, followed.path) !== undefined));
           const status = limited() ? 429 : res.statusCode;
-          const free =
-            res.headersSent &&
-            (status === 429 ||
-              (req.route === undefined &&
-                followed !== undefined &&
-                (gated(followed.method, followed.path) !== undefined ||
-                  ((strict || caseSensitive) && looseGated(followed.method, followed.path) !== undefined))));
+          const free = res.headersSent && (status === 429 || (back && followed.addsSlash));
           const spend =
-            !res.headersSent || status >= 500 || (req.route === undefined && status >= 400 && status < 500);
-          if (!free && !spend) return;
+            back ||
+            !res.headersSent ||
+            status >= 500 ||
+            (req.route === undefined && status >= 400 && status < 500);
+          if (!free && !spend) {
+            owed.delete(paymentKey);
+            return;
+          }
           void giveBack(redeemed, ticket, !free).catch(() => {
             /* keep the merchant's failure, not ours */
           });
         });
       }
     }
+
+    // With no way to give the ticket back, nothing is owed after this answer.
+    if (!redeemed?.release) owed.delete(paymentKey);
 
     res.setHeader(HEADER_PAYMENT_RESPONSE_V2, encodeBase64Json(settleJson));
     // PAID, SO PRIVATE. The handler or express.static sets its own
@@ -986,15 +1032,15 @@ function canonicalPath(path: string): string | null {
 
 /**
  * The method and mount-relative path of the request fetch makes to follow
- * this redirect, or undefined when fetch does not follow it or the target
- * leaves this origin or `baseUrl`.
+ * this redirect, and whether it only adds a trailing slash; undefined when
+ * fetch does not follow it or the target leaves this origin or `baseUrl`.
  */
 function followedRequest(
   res: Response,
   method: string,
   originalUrl: string,
   baseUrl: string
-): { method: string; path: string } | undefined {
+): { method: string; path: string; addsSlash: boolean } | undefined {
   const status = res.statusCode;
   let follow: string;
   if (status === 301 || status === 302) follow = method === "POST" ? "GET" : method;
@@ -1017,7 +1063,8 @@ function followedRequest(
   const rest = target.pathname.slice(baseUrl.length);
   if (rest !== "" && !rest.startsWith("/")) return undefined;
   // "" is the mount's root without its slash, as the handler reads it.
-  return { method: follow, path: rest };
+  const addsSlash = (method === "GET" || method === "HEAD") && target.pathname === `${self.pathname}/`;
+  return { method: follow, path: rest, addsSlash };
 }
 
 function respond402WithRequired(

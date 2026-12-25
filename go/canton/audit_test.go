@@ -68,6 +68,35 @@ func TestUnknownOutcomeThenRetryPastTheDeadlineIsServed(t *testing.T) {
 	assert.Equal(t, 402, do(h, "GET", "/paid", sig).Code, "and only once")
 }
 
+func TestRetryAfterTheRouteTermsChangedIsNotOfferedASecondPayment(t *testing.T) {
+	changes := map[string]func(*Route){
+		"memo":  func(r *Route) { r.Memo = "order-v2" },
+		"price": func(r *Route) { r.Price = CC("0.5") },
+	}
+	for name, change := range changes {
+		t.Run(name, func(t *testing.T) {
+			f := startMock(t)
+			f.settle = func(_ int32, w http.ResponseWriter) { w.WriteHeader(502) }
+			store := NewMemoryStore()
+			before := newGate(t, f, okHandler(new(atomic.Int32)), func(c *Config) { c.Store = store })
+			sig := signatureFor(t, before, testPreparedTx)
+			require.Equal(t, 503, do(before, "GET", "/paid", sig).Code)
+
+			f.verify = func(_ int32, w http.ResponseWriter) { verifyInvalid(w, "invalid_exact_canton_expired") }
+			after := newGate(t, f, okHandler(new(atomic.Int32)), func(c *Config) {
+				c.Store = store
+				route := c.Routes["GET /paid"]
+				change(&route)
+				c.Routes = map[string]Route{"GET /paid": route}
+			})
+			retry := do(after, "GET", "/paid", sig)
+			assert.Equal(t, 503, retry.Code, retry.Body.String())
+			assert.Empty(t, retry.Header().Get(headerPaymentRequired))
+			assert.Equal(t, "settlement_pending", paymentResponse(t, retry)["errorReason"])
+		})
+	}
+}
+
 func TestAttemptIsRecordedBeforeTheFirstSettleCall(t *testing.T) {
 	f := startMock(t)
 	store := NewMemoryStore()
@@ -183,7 +212,7 @@ func TestSkipVerifyOnlyForTheVeryBytesThatWereAttempted(t *testing.T) {
 	junk := signatureWithPayload(t, h, "GET", "/paid", strings.Replace(payloadJSON(testPreparedTx), "c2lnbmF0dXJl", "Zm9yZ2Vk", 1))
 	verifies := f.verifyCalls.Load()
 	w := do(h, "GET", "/paid", junk)
-	assert.Equal(t, 402, w.Code)
+	assert.Equal(t, 503, w.Code, "the payment they name may have moved: no fresh offer")
 	assert.Equal(t, verifies+1, f.verifyCalls.Load(), "different bytes are verified, not skipped")
 	assert.Equal(t, int32(0), hits.Load(), "the paid handler did not run for junk")
 
