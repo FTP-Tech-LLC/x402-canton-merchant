@@ -268,17 +268,31 @@ func (g *gate) logStoreError(ctx context.Context, operation, hash string, err er
 		slog.String("canonicalHash", hash), slog.String("error", err.Error()))
 }
 
-// flush writes the buffered SDK answer, after rewriting the one answer the SDK
-// gets wrong: a /verify outage is a 503, not a 402. If the write or the flush
-// fails, the response was not delivered, so the claim is released and the
-// retry of the same payment is served once.
+// flush writes the buffered SDK answer, after rewriting the three 402s the SDK
+// gets wrong: a recorded payment it refuses before /settle is asked, as after a
+// change of the route's price, may have moved money, a /verify outage is not a
+// refusal, and a payment settled by a request this store knows nothing of gets
+// no second offer. If the write or the flush fails, the response was not
+// delivered, so the claim is released and the retry of the same payment is
+// served once.
 func (g *gate) flush(w http.ResponseWriter, state *requestState, buffered *bufferWriter) bool {
 	state.mu.Lock()
-	verifyUnavailable := state.verifyUnavailable
+	verified, verifyUnavailable, alreadySettled := state.verified, state.verifyUnavailable, state.alreadySettled
 	state.mu.Unlock()
-	if verifyUnavailable && buffered.finalStatus() == http.StatusPaymentRequired {
-		writeGateError(w, http.StatusServiceUnavailable, msgVerifyUnavailable)
-		return false
+	if buffered.finalStatus() == http.StatusPaymentRequired {
+		switch {
+		case state.prior != nil && !verified:
+			g.logger.WarnContext(state.requestCtx, "recorded payment refused by the SDK: answered 503, not passed through",
+				slog.String("canonicalHash", state.identity.canonicalHash))
+			g.writeOutcomeUnknown(w, firstNonEmpty(state.prior.UpdateID, state.identity.preparedTxHash))
+			return false
+		case verifyUnavailable:
+			writeGateError(w, http.StatusServiceUnavailable, msgVerifyUnavailable)
+			return false
+		case alreadySettled:
+			writeGateError(w, http.StatusPaymentRequired, errReasonAlreadySettled)
+			return false
+		}
 	}
 	for name, values := range buffered.header {
 		w.Header()[name] = values

@@ -44,6 +44,7 @@
  * so this wrapper composes cleanly without a framework version pin.
  */
 
+import { createHash } from "node:crypto";
 import {
   HEADER_PAYMENT_REQUIRED_V2,
   HEADER_PAYMENT_SIGNATURE_V2,
@@ -114,6 +115,36 @@ let processRedeemed: RedeemedStore | undefined;
 /** Waits before each retry of a `settlement_pending` settle: about 7 s in all. */
 const PENDING_RETRY_MS = [1000, 2000, 4000];
 
+/** The facilitator's refusal of a payment that settled before. */
+const ALREADY_SETTLED = "invalid_exact_canton_payment_already_settled";
+
+/** For a payment that may have settled. */
+const UNCONFIRMED =
+  "facilitator could not confirm the payment — do NOT pay again; " +
+  "retry the same payment or check the merchant's receipt";
+
+/**
+ * Payments sent to /settle and neither refused nor served since, by a hash of
+ * their header: the newest 10,000, each for an hour.
+ */
+function owedPayments() {
+  const since = new Map<string, number>();
+  return {
+    has(key: string): boolean {
+      const at = since.get(key);
+      return at !== undefined && Date.now() - at < 60 * 60_000;
+    },
+    add(key: string): void {
+      since.delete(key);
+      since.set(key, Date.now());
+      if (since.size > 10_000) since.delete(since.keys().next().value!);
+    },
+    delete(key: string): void {
+      since.delete(key);
+    },
+  };
+}
+
 /** The body of a 503 /settle when it is the scheme's `settlement_pending`
  *  answer, else null (a proxy error page, or a facilitator that cannot tell). */
 async function pendingBody(r: Response): Promise<Record<string, unknown> | null> {
@@ -137,6 +168,7 @@ export function withCantonPayment<TCtx = unknown>(
       ? null
       : (config.redeemed ??
         (processRedeemed ??= createInMemoryRedeemedStore()));
+  const owed = owedPayments();
 
   // Config-time guard (audit L1): asset must agree with extra.instrumentId on
   // every advertised entry (the facilitator validates instrumentId and ignores
@@ -179,6 +211,9 @@ export function withCantonPayment<TCtx = unknown>(
       );
     }
 
+    const paymentKey = createHash("sha256").update(sigHeader).digest("base64");
+    const wasOwed = owed.has(paymentKey);
+
     // /verify
     let verifyJson: { isValid?: boolean; invalidReason?: string };
     try {
@@ -197,8 +232,10 @@ export function withCantonPayment<TCtx = unknown>(
       if (!r.ok) {
         return jsonError(
           502,
-          "facilitator could not verify the payment — retry the SAME " +
-            "payment; nothing was settled"
+          wasOwed
+            ? UNCONFIRMED
+            : "facilitator could not verify the payment — retry the SAME " +
+                "payment; this request settled nothing"
         );
       }
       verifyJson = (await r.json()) as typeof verifyJson;
@@ -206,7 +243,11 @@ export function withCantonPayment<TCtx = unknown>(
       return jsonError(502, "facilitator unreachable on /verify");
     }
 
-    if (!verifyJson.isValid) {
+    // An owed payment past its deadline is "expired" here whatever became of
+    // it: /settle knows (see the express middleware).
+    if (!verifyJson.isValid && !wasOwed) {
+      // Settled by a request this process knows nothing of: no offer either.
+      if (verifyJson.invalidReason === ALREADY_SETTLED) return jsonError(402, ALREADY_SETTLED);
       return paymentRequired(request, config, verifyJson.invalidReason);
     }
     // The payer left during /verify: settle nothing (see the express middleware).
@@ -224,6 +265,7 @@ export function withCantonPayment<TCtx = unknown>(
     > = {};
     // A pending settle is retried with the same payment; see the express
     // middleware.
+    owed.add(paymentKey);
     for (let attempt = 0; ; attempt++) {
       try {
         const r = await fetchImpl(`${facilitatorUrl}/settle`, {
@@ -248,13 +290,7 @@ export function withCantonPayment<TCtx = unknown>(
         // express middleware) and is retried below like a 200 one.
         if (!r.ok) {
           const pending = r.status === 503 ? await pendingBody(r) : null;
-          if (!pending) {
-            return jsonError(
-              502,
-              "facilitator could not confirm the payment — do NOT pay again; " +
-                "retry the same payment or check the merchant's receipt"
-            );
-          }
+          if (!pending) return jsonError(502, UNCONFIRMED);
           settleJson = pending as typeof settleJson;
         } else {
           settleJson = (await r.json()) as typeof settleJson;
@@ -263,19 +299,17 @@ export function withCantonPayment<TCtx = unknown>(
         // See the express middleware: a connection that was never established
         // PROVES the request never left this server, so nothing was settled and a
         // retry is free. Everything else happened with a socket open and the
-        // request possibly delivered — that one stays ambiguous.
-        if (connectionNeverEstablished(err)) {
+        // request possibly delivered — that one stays ambiguous, and so does a
+        // payment an earlier /settle call received.
+        if (!wasOwed && attempt === 0 && connectionNeverEstablished(err)) {
+          owed.delete(paymentKey);
           return jsonError(
             502,
             "facilitator unreachable on /settle — the request never left this " +
-              "server, so nothing was settled; retry the same payment"
+              "server and settled nothing; retry the same payment"
           );
         }
-        return jsonError(
-          502,
-          "facilitator could not confirm the payment — do NOT pay again; " +
-            "retry the same payment or check the merchant's receipt"
-        );
+        return jsonError(502, UNCONFIRMED);
       }
       if (settleJson.errorReason === "settlement_pending" && attempt < PENDING_RETRY_MS.length) {
         await new Promise((r) => setTimeout(r, PENDING_RETRY_MS[attempt]));
@@ -295,7 +329,7 @@ export function withCantonPayment<TCtx = unknown>(
     // decides on (see the express middleware). Without a store, a refusal.
     if (
       settleJson.success !== true &&
-      settleJson.errorReason === "invalid_exact_canton_payment_already_settled" &&
+      settleJson.errorReason === ALREADY_SETTLED &&
       typeof settleJson.transaction === "string" &&
       settleJson.transaction.length > 0 &&
       redeemed !== null
@@ -312,6 +346,7 @@ export function withCantonPayment<TCtx = unknown>(
     // Positive confirmation only (SEC-1 / M1): a missing or non-`true`
     // `success` must NOT fall through to running the handler.
     if (settleJson.success !== true) {
+      if (settleJson.errorReason) owed.delete(paymentKey);
       return jsonError(402, settleJson.errorReason ?? "settle failed");
     }
     // Settled, but the payer left: claim nothing and run nothing, so a retry of
@@ -395,6 +430,8 @@ export function withCantonPayment<TCtx = unknown>(
       }
       return false;
     };
+    // With no way to give the ticket back, nothing is owed after this answer.
+    if (!redeemed?.release) owed.delete(paymentKey);
     let original: Response;
     try {
       original = await handler(request, context);
@@ -418,6 +455,7 @@ export function withCantonPayment<TCtx = unknown>(
       await original.body?.cancel().catch(() => undefined);
       return limitedResponse(ticket, requirements.network);
     }
+    if (original.status < 500) owed.delete(paymentKey);
     const headers = new Headers(original.headers);
     headers.set(HEADER_PAYMENT_RESPONSE_V2, encodeBase64Json(settleJson));
     // Paid, so private: a shared cache in front must not serve this body to the

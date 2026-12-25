@@ -103,7 +103,7 @@ func run(logger *slog.Logger) error {
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		WriteTimeout:      writeTimeout,
-		MaxHeaderBytes:    64 << 10, // a PAYMENT-SIGNATURE is 8 to 16 KiB; proxies must accept 32 KiB
+		MaxHeaderBytes:    64 << 10, // a PAYMENT-SIGNATURE is 8 to 16 KiB, about 22 in USDC; proxies must accept 32 KiB
 	}
 	errs := make(chan error, 1)
 	go func() { errs <- server.ListenAndServe() }()

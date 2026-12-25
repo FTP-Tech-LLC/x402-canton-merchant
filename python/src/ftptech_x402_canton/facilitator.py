@@ -229,6 +229,9 @@ class CantonFacilitator:
                         state.verified = True
                         if result.payer:
                             state.payer = result.payer
+                elif result.invalid_reason == ERR_REASON_ALREADY_SETTLED:
+                    with state.mutex:
+                        state.already_settled = True
                 return result
         if 400 <= answer.status < 500 and answer.status != 429:
             raise VerifyRefusedError(

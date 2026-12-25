@@ -35,6 +35,7 @@ class RequestState:
     payer: str = ""  # proven payer: from an isValid:true verify, or recorded for a retry
     verified: bool = False  # /verify passed, or was skipped for a recorded payment
     verify_unavailable: bool = False
+    already_settled: bool = False  # /verify refused the payment as settled before
     settle_calls: int = 0
     settle_unknown: bool = False  # outcome unknown after the settle budget
     last_status: int = 0  # HTTP status of the last facilitator answer, 0 when none arrived

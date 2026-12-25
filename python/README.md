@@ -99,7 +99,7 @@ The plugin must see a payer who leaves during settle, or that payer is charged a
 | waitress, with Flask | only with a setting | `channel_request_lookahead=1` |
 | Flask under uvicorn or hypercorn (WSGI mode or an adapter), TLS ended in the WSGI server, Mangum | no | serve Flask with gunicorn, uWSGI or waitress; end TLS in a proxy; Mangum is unsupported |
 
-- Allow a 32 KiB `PAYMENT-SIGNATURE` header in every proxy and server (it is about 11 KiB).
+- Allow a 32 KiB `PAYMENT-SIGNATURE` header in every proxy and server (it is about 11 KiB, or 22 KiB for a payment in Circle's USDC).
 - Set worker, proxy and shutdown timeouts to at least `request_budget(config)`, 525 s with the defaults.
 - Stop the server gracefully: `server.lifespan` or `close()` waits for paid requests in flight.
 - The facilitator limits calls per payer: limit per payer in your handler too.

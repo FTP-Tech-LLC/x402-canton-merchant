@@ -41,7 +41,7 @@ Every rule, limit and caveat of the plugin, by topic. The [README](README.md) ha
 - /settle is never tied to the payer's connection or to a cancelled request. It runs to its own timeout (`settle_timeout`, 65 s per call).
 - Settle is retried with the identical bytes on `settlement_pending`, transport errors, timeouts, 429 and 5xx, at most `settle_calls` times (default 4, the SDK's own retry included).
 - Any answer without a parsed verdict counts as unknown.
-- /verify outages (429, 5xx, timeout) are 503 `nothing was settled; retry the same payment`. A real `isValid:false` stays 402.
+- /verify outages (429, 5xx, timeout) are 503 `this request settled nothing; retry the same payment`. A real `isValid:false` stays 402, without an offer for a payment that has already settled.
 
 ## Lost answers and unknown outcomes
 
@@ -146,7 +146,7 @@ Every rule, limit and caveat of the plugin, by topic. The [README](README.md) ha
 - One paid request holds a worker for `request_budget(config)`: 525 s with the defaults (120 s payment lifetime, 4 settle calls of 65 s, the pauses, 13 store calls of 10 s). A single settle usually takes under 60 s.
 - The budget assumes a store call under 10 s. `from_url`'s 1 s timeouts keep a call (about 8 round trips) under that. With raised timeouts the budget grows by 13 calls times the difference, for a `RedisStore` over redis-py; a custom store can set `call_budget_seconds`.
 - Use it as the minimum for your server's worker timeout, your proxy's read timeout and the shutdown grace.
-- Proxies and servers must accept a `PAYMENT-SIGNATURE` of 32 KiB (it is about 11 KiB).
+- Proxies and servers must accept a `PAYMENT-SIGNATURE` of 32 KiB (it is about 11 KiB, or 22 KiB for a payment in Circle's USDC).
 - gunicorn: `--limit-request-field_size 32768` (the default 8190 rejects it) and `--timeout 530`.
 - nginx: `large_client_header_buffers 4 32k;` and `proxy_read_timeout 530s;`.
 - uvicorn with `--http h11` (or without httptools) and other servers also have header limits: allow 32 KiB.

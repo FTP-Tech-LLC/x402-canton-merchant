@@ -279,11 +279,24 @@ func TestVerifyOutagesAre503NotThe402(t *testing.T) {
 			assert.Equal(t, 503, w.Code)
 			assert.Equal(t, "3", w.Header().Get(headerRetryAfter))
 			assert.Equal(t, cacheControlNoStore, w.Header().Get(headerCacheControl))
-			assert.JSONEq(t, `{"error":"verification unavailable: nothing was settled; retry the same payment"}`, w.Body.String())
+			assert.JSONEq(t, `{"error":"verification unavailable: this request settled nothing; retry the same payment"}`, w.Body.String())
 			assert.Equal(t, int32(0), hits.Load())
 			assert.Equal(t, int32(0), f.settleCalls.Load())
 		})
 	}
+}
+
+func TestAPaymentSettledElsewhereGetsNoSecondOffer(t *testing.T) {
+	f := startMock(t)
+	f.verify = func(_ int32, w http.ResponseWriter) { verifyInvalid(w, errReasonAlreadySettled) }
+	var hits atomic.Int32
+	h := newGate(t, f, okHandler(&hits))
+	w := do(h, "GET", "/paid", signatureFor(t, h, testPreparedTx))
+	assert.Equal(t, 402, w.Code)
+	assert.Empty(t, w.Header().Get(headerPaymentRequired))
+	assert.JSONEq(t, `{"error":"invalid_exact_canton_payment_already_settled"}`, w.Body.String())
+	assert.Equal(t, int32(0), hits.Load())
+	assert.Equal(t, int32(0), f.settleCalls.Load())
 }
 
 func TestVerifyTimeoutIs503(t *testing.T) {

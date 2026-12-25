@@ -6,7 +6,7 @@ The details behind the [README](README.md): what the payer sees, how stores and 
 
 - The gate settles only after your handler answered 2xx. If the facilitator then refuses /settle, the payer gets 402 `settlement_failed` and is not charged. Your handler has already run.
 - Every gate 503 tells the payer to retry the same payment, with `Retry-After`. Only the ones that say `do NOT pay again` mean money may have moved.
-- While the facilitator cannot verify, the payer gets 503 `verification unavailable: nothing was settled`. With a full memory store the payer gets 503 `nothing was charged` before any settle.
+- While the facilitator cannot verify, the payer gets 503 `verification unavailable: this request settled nothing`. A payment the facilitator has already settled, and this gate has no record of, gets 402 without an offer once its deadline has passed. With a full memory store the payer gets 503 `nothing was charged` before any settle.
 - A 4xx or 5xx from your handler is not charged and passes through. Answer 429 for an over-limit payer.
 - A 3xx becomes 502 and is not charged. `SettleOnRedirect` changes that.
 - A payer who disconnects before the settle is not charged and may resend the payment until its deadline. Each resend that runs your handler counts toward the payment's three runs (see Runs per payment).
@@ -126,7 +126,7 @@ The details behind the [README](README.md): what the payer sees, how stores and 
 - The platform's stop timeout counts too: `docker stop -t`, Kubernetes `terminationGracePeriodSeconds`. Their defaults (10 s, 30 s) are far below it.
 - One /settle can take about 57 s. A stop inside the budget can end a paid request mid-settle.
 - The gate lifts `http.Server.WriteTimeout` itself once /verify passes.
-- Proxies must accept a `PAYMENT-SIGNATURE` of 32 KiB: nginx `large_client_header_buffers 4 32k;`. The header is 8 to 16 KiB.
+- Proxies must accept a `PAYMENT-SIGNATURE` of 32 KiB: nginx `large_client_header_buffers 4 32k;`. The header is 8 to 16 KiB, about 22 KiB for a payment in Circle's USDC.
 - `Timeout` is the SDK's deadline on /verify. It does not bound your handler.
 - `SettleTimeout` (65 s) bounds each /settle call. A client or transport timeout on your `HTTPClient` does not cap it.
 - The plugin lifts that timeout on a copy of a plain `*http.Transport`, including one set up with `x/net/http2`.
